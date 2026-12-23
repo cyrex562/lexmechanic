@@ -432,6 +432,7 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/unretitle-library/{library_id}", post(retitle_library::unretitle))
         .route("/retitle-runs/{library_id}", get(retitle_library::runs))
         .route("/find-isbns/{library_id}", post(review_queue::find_isbns))
+        .route("/match-metadata/{library_id}", post(review_queue::match_metadata))
         .route("/proposals/{library_id}", get(review_queue::list))
         .route("/proposals/accept/{library_id}", post(review_queue::accept))
         .route("/proposals/reject/{library_id}", post(review_queue::reject))

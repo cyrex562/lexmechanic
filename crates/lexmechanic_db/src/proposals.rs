@@ -20,9 +20,13 @@
 //! # A proposal
 //!
 //! `field` names what would change: `identifiers:isbn` (one identifier of the
-//! book's identifier map), and later `title`, `authors`, `publisher`.
-//! `old_value` is what the book held when the proposal was made and `new_value`
-//! what it proposes, both JSON (`null` for "nothing"). `evidence` is JSON for
+//! book's identifier map), or one of the fields in [`WRITABLE_FIELDS`]:
+//! `title`, `publisher`, `pubdate` (an RFC 3339 timestamp, as the library
+//! stores it), `series`, `series_index` (a number), and the lists `authors` and
+//! `languages` (JSON arrays, compared **in order**: the first author is the one
+//! the book is filed under). `old_value` is what the book held when the
+//! proposal was made and `new_value` what it proposes, both JSON (`null` for
+//! "nothing"; an empty list counts as nothing). `evidence` is JSON for
 //! the reviewer: `{snippet, page, occurrences, alternatives: [{value, score,
 //! ..}]}`, where `page` is **1-based**. `score` is 0.0..=1.0.
 //!
@@ -43,6 +47,10 @@
 //!   gets a batch id (`acc-...`), kept on its rows, and [`undo`] puts back the
 //!   old values of exactly that batch (the books' other fields are untouched,
 //!   and a book edited since is left alone).
+//! - Writing `authors` goes through the engine's own author write, so
+//!   `author_sort` is recomputed and `last_modified` bumped exactly as an edit
+//!   in the table does. (Undo writes the old names back the same way, so a
+//!   hand-set `author_sort` that differed from the derived one is not restored.)
 //! - An `identifiers:<type>` proposal **merges** into the book's identifier map:
 //!   the other identifiers are written back as they were.
 //!
@@ -73,6 +81,12 @@ static WRITE: Mutex<()> = Mutex::new(());
 
 /// Proposals per `IN (...)` list, below SQLite's variable limit.
 const IN_CHUNK: usize = 500;
+
+/// The book fields (besides `identifiers:<type>`) a proposal can write.
+pub const WRITABLE_FIELDS: &[&str] = &["title", "authors", "publisher", "pubdate", "series", "series_index", "languages"];
+
+/// Other alternatives kept on a proposal's evidence when a source loses to another.
+const MAX_STORED_ALTERNATIVES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,6 +206,8 @@ pub struct Counts {
     pub by_status: BTreeMap<String, i64>,
     /// By source, over the filter without its `source`.
     pub by_source: BTreeMap<String, i64>,
+    /// By field, over the filter without its `field`.
+    pub by_field: BTreeMap<String, i64>,
 }
 
 /// What an accept did.
@@ -229,22 +245,103 @@ fn join_identifiers(ids: &[(String, String)]) -> String {
     ids.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(",")
 }
 
-fn value_text(v: &Value) -> Option<String> {
+/// A value reduced to what two values of one field are compared by: `None` for
+/// nothing (null, blank text, an empty list), text trimmed, a list as its
+/// non-blank items **in order**, a `series_index` as a number whatever its
+/// spelling (`2`, `2.0`, `"2"`).
+pub(crate) fn canon(field: &str, v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
-        Value::String(s) => Some(s.clone()).filter(|s| !s.is_empty()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(|i| canon(field, i)).collect();
+            (!parts.is_empty()).then(|| parts.join("\u{1f}"))
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if field == "series_index" {
+                Some(t.parse::<f64>().map_or_else(|_| t.to_string(), |n| n.to_string()))
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Value::Number(n) if field == "series_index" => n.as_f64().map(|n| n.to_string()),
         other => Some(other.to_string()),
     }
 }
 
 /// The value a field holds in the library right now, as the JSON a proposal
 /// compares against.
-fn current_value(cache: &Cache, book_id: i32, field: &str) -> Result<Value> {
+pub(crate) fn current_value(cache: &Cache, book_id: i32, field: &str) -> Result<Value> {
     if let Some(kind) = field.strip_prefix("identifiers:") {
         let raw = cache.field_for(book_id, "identifiers")?.unwrap_or_default();
         return Ok(parse_identifiers(&raw).into_iter().find(|(k, _)| k == kind).map_or(Value::Null, |(_, v)| Value::String(v)));
     }
-    Ok(cache.field_for(book_id, field)?.filter(|s| !s.is_empty()).map_or(Value::Null, Value::String))
+    match field {
+        "authors" => Ok(Value::Array(cache.author_names_for_book(book_id)?.into_iter().map(Value::String).collect())),
+        "languages" => {
+            let raw = cache.field_for(book_id, "languages")?.unwrap_or_default();
+            Ok(Value::Array(raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::String(s.to_string())).collect()))
+        }
+        // calibre's "undefined date" means no publication date.
+        "pubdate" => Ok(cache.field_for(book_id, "pubdate")?.filter(|s| !s.is_empty() && s != crate::cache::UNDEFINED_DATE).map_or(Value::Null, Value::String)),
+        _ => Ok(cache.field_for(book_id, field)?.filter(|s| !s.is_empty()).map_or(Value::Null, Value::String)),
+    }
+}
+
+/// The text the engine's field write takes for a proposal's `new_value`, or why
+/// the proposal cannot be written.
+fn write_value(field: &str, v: &Value) -> std::result::Result<String, String> {
+    let names = |sep: &str, forbidden: &[&str]| -> std::result::Result<String, String> {
+        let items: Vec<&str> = match v {
+            Value::Array(items) => items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect(),
+            Value::String(s) if !s.trim().is_empty() => vec![s.trim()],
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            return Err(format!("{field} needs at least one name"));
+        }
+        if let Some(bad) = items.iter().find(|i| forbidden.iter().any(|f| i.contains(f))) {
+            return Err(format!("{bad:?} cannot be stored as one entry of {field}"));
+        }
+        Ok(items.join(sep))
+    };
+    match field {
+        "authors" => names(" & ", &["&"]),
+        "languages" => names(", ", &[","]),
+        "title" | "publisher" | "series" => match v.as_str().map(str::trim) {
+            Some(t) if !t.is_empty() => Ok(t.to_string()),
+            _ => Err(format!("{field} needs a text value")),
+        },
+        "series_index" => match v {
+            Value::Number(n) => n.as_f64().filter(|n| n.is_finite()).map(|n| n.to_string()).ok_or_else(|| "series_index is not a number".to_string()),
+            Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.to_string()).ok_or_else(|| format!("{s:?} is not a series number")),
+            _ => Err("series_index needs a number".to_string()),
+        },
+        "pubdate" => match v.as_str() {
+            Some(t) if chrono::DateTime::parse_from_rfc3339(t).is_ok() => Ok(t.to_string()),
+            _ => Err(format!("{v} is not an RFC 3339 date")),
+        },
+        other => Err(format!("the field {other:?} cannot be written by a proposal")),
+    }
+}
+
+/// The text that puts a field back to `old` (what [`undo`] writes).
+fn restore_value(field: &str, old: &Value) -> String {
+    match field {
+        "authors" | "languages" => {
+            let sep = if field == "authors" { " & " } else { ", " };
+            match old {
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(sep),
+                Value::String(s) => s.clone(),
+                _ => String::new(),
+            }
+        }
+        "pubdate" => old.as_str().map_or_else(|| crate::cache::UNDEFINED_DATE.to_string(), str::to_string),
+        "series_index" => write_value(field, old).unwrap_or_else(|_| "1".to_string()),
+        _ => old.as_str().map(str::to_string).unwrap_or_default(),
+    }
 }
 
 /// The sidecar. Cheap to open; a job opens one and keeps it.
@@ -291,6 +388,16 @@ impl ProposalStore {
                  outcome TEXT NOT NULL,
                  at INTEGER NOT NULL,
                  PRIMARY KEY (job, book_id)
+             );
+             -- What an online catalog answered for an ISBN, so a rerun does not
+             -- ask again. `body` is the answer as JSON (an empty list is a
+             -- cached \"not found\").
+             CREATE TABLE IF NOT EXISTS catalog_cache (
+                 source TEXT NOT NULL,
+                 isbn TEXT NOT NULL,
+                 fetched INTEGER NOT NULL,
+                 body TEXT NOT NULL,
+                 PRIMARY KEY (source, isbn)
              );",
         )?;
         Ok(ProposalStore { conn: Mutex::new(conn), path })
@@ -298,6 +405,12 @@ impl ProposalStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The raw connection, for a test that needs to age a row.
+    #[cfg(test)]
+    pub(crate) fn conn_for_tests(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
     }
 
     /// Records `proposals` in one transaction, applying the rules in the
@@ -354,8 +467,8 @@ impl ProposalStore {
     }
 
     /// `WHERE` clause and parameters for `filter`, leaving out the parts named
-    /// in `skip_status` / `skip_source` (for [`ProposalStore::counts`]).
-    fn where_clause(filter: &Filter, skip_status: bool, skip_source: bool) -> (String, Vec<SqlValue>) {
+    /// in `skip_status` / `skip_source` / `skip_field` (for [`ProposalStore::counts`]).
+    fn where_clause(filter: &Filter, skip_status: bool, skip_source: bool, skip_field: bool) -> (String, Vec<SqlValue>) {
         let mut clauses: Vec<String> = Vec::new();
         let mut args: Vec<SqlValue> = Vec::new();
         if let (Some(status), false) = (filter.status, skip_status) {
@@ -366,7 +479,7 @@ impl ProposalStore {
             clauses.push("source = ?".into());
             args.push(source.clone().into());
         }
-        if let Some(field) = &filter.field {
+        if let (Some(field), false) = (&filter.field, skip_field) {
             clauses.push("field = ?".into());
             args.push(field.clone().into());
         }
@@ -415,7 +528,7 @@ impl ProposalStore {
     /// One page of the matches, best score first (then oldest first).
     pub fn list(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Page> {
         let conn = self.conn.lock().unwrap();
-        let (clause, args) = Self::where_clause(filter, false, false);
+        let (clause, args) = Self::where_clause(filter, false, false, false);
         let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM proposals{clause}"), params_from_iter(args.iter()), |r| r.get(0))?;
         let mut args = args;
         args.push((limit.min(5000) as i64).into());
@@ -454,7 +567,7 @@ impl ProposalStore {
             Selection::Filter(filter) => {
                 let filter = Filter { status: Some(Status::Pending), ..filter.clone() };
                 let conn = self.conn.lock().unwrap();
-                let (clause, args) = Self::where_clause(&filter, false, false);
+                let (clause, args) = Self::where_clause(&filter, false, false, false);
                 let mut stmt = conn.prepare(&format!("SELECT id FROM proposals{clause} ORDER BY score DESC, id ASC"))?;
                 let ids = stmt.query_map(params_from_iter(args.iter()), |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
                 Ok(ids)
@@ -465,11 +578,15 @@ impl ProposalStore {
     pub fn counts(&self, filter: &Filter) -> Result<Counts> {
         let conn = self.conn.lock().unwrap();
         let mut counts = Counts::default();
-        for (column, skip_status, skip_source) in [("status", true, false), ("source", false, true)] {
-            let (clause, args) = Self::where_clause(filter, skip_status, skip_source);
+        for (column, skip_status, skip_source, skip_field) in [("status", true, false, false), ("source", false, true, false), ("field", false, false, true)] {
+            let (clause, args) = Self::where_clause(filter, skip_status, skip_source, skip_field);
             let mut stmt = conn.prepare(&format!("SELECT {column}, COUNT(*) FROM proposals{clause} GROUP BY {column}"))?;
             let rows = stmt.query_map(params_from_iter(args.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let target = if column == "status" { &mut counts.by_status } else { &mut counts.by_source };
+            let target = match column {
+                "status" => &mut counts.by_status,
+                "source" => &mut counts.by_source,
+                _ => &mut counts.by_field,
+            };
             target.extend(rows);
         }
         Ok(counts)
@@ -529,6 +646,57 @@ impl ProposalStore {
     /// Forgets what `job` examined, so the next run reads every book again.
     pub fn clear_examined(&self, job: &str) -> Result<()> {
         self.conn.lock().unwrap().execute("DELETE FROM examined WHERE job = ?1", [job])?;
+        Ok(())
+    }
+
+    /// The pending proposals of these books, by `(book, field)`. There is at
+    /// most one per pair (a newer proposal supersedes the older).
+    pub fn pending_for_books(&self, book_ids: &[i32]) -> Result<HashMap<(i32, String), Proposal>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = HashMap::new();
+        for chunk in book_ids.chunks(IN_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!("SELECT {} FROM proposals WHERE status = 'pending' AND book_id IN ({marks}) ORDER BY id", Self::COLUMNS))?;
+            for p in stmt.query_map(params_from_iter(chunk.iter()), Self::row)?.collect::<rusqlite::Result<Vec<_>>>()? {
+                out.insert((p.book_id, p.field.clone()), p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records `alt` (`{value, score, source, ..}`) among the alternatives of the
+    /// pending proposal `id`: another source's value for the same field that
+    /// scored lower, kept so the reviewer can still pick it. The same
+    /// `(value, source)` is kept once, and only the best
+    /// [`MAX_STORED_ALTERNATIVES`] stay.
+    pub fn add_alternative(&self, id: i64, alt: Value) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn.query_row("SELECT evidence FROM proposals WHERE id = ?1 AND status = 'pending'", [id], |r| r.get(0)).ok();
+        let Some(raw) = raw else { return Ok(()) };
+        let mut evidence: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if !evidence.is_object() {
+            evidence = json!({});
+        }
+        let mut alts: Vec<Value> = evidence.get("alternatives").and_then(Value::as_array).cloned().unwrap_or_default();
+        alts.retain(|a| !(a.get("value") == alt.get("value") && a.get("source") == alt.get("source")));
+        alts.push(alt);
+        alts.sort_by(|a, b| b.get("score").and_then(Value::as_f64).unwrap_or(0.0).total_cmp(&a.get("score").and_then(Value::as_f64).unwrap_or(0.0)));
+        alts.truncate(MAX_STORED_ALTERNATIVES);
+        evidence["alternatives"] = Value::Array(alts);
+        conn.execute("UPDATE proposals SET evidence = ?2 WHERE id = ?1", rusqlite::params![id, serde_json::to_string(&evidence)?])?;
+        Ok(())
+    }
+
+    /// What `source` answered for `isbn` and when (Unix seconds), if it was asked.
+    pub fn catalog_get(&self, source: &str, isbn: &str) -> Result<Option<(i64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row("SELECT fetched, body FROM catalog_cache WHERE source = ?1 AND isbn = ?2", [source, isbn], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).ok();
+        Ok(row)
+    }
+
+    /// Remembers `source`'s answer for `isbn` (replacing an older one).
+    pub fn catalog_put(&self, source: &str, isbn: &str, body: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("INSERT OR REPLACE INTO catalog_cache (source, isbn, fetched, body) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![source, isbn, crate::trash::now_secs(), body])?;
         Ok(())
     }
 
@@ -612,13 +780,13 @@ pub fn accept(cache: &Cache, store: &ProposalStore, selection: &Selection, chose
                 continue;
             }
         };
-        if value_text(&current) != value_text(&p.old_value) {
+        if canon(&p.field, &current) != canon(&p.field, &p.old_value) {
             stale.push(p.id);
             continue;
         }
         let entry = writes.entry(p.book_id).or_insert_with(|| Write { ids: Vec::new(), identifiers: None, fields: Vec::new() });
         if let Some(kind) = p.field.strip_prefix("identifiers:") {
-            let Some(value) = value_text(&p.new_value) else {
+            let Some(value) = canon(&p.field, &p.new_value) else {
                 report.failures.push((p.id, "an identifier proposal needs a value".to_string()));
                 continue;
             };
@@ -638,11 +806,13 @@ pub fn accept(cache: &Cache, store: &ProposalStore, selection: &Selection, chose
                 None => ids.push((kind.to_string(), value)),
             }
         } else {
-            let Some(text) = p.new_value.as_str() else {
-                report.failures.push((p.id, format!("the field {:?} takes only a text value here", p.field)));
-                continue;
-            };
-            entry.fields.push((p.field.clone(), text.to_string()));
+            match write_value(&p.field, &p.new_value) {
+                Ok(text) => entry.fields.push((p.field.clone(), text)),
+                Err(why) => {
+                    report.failures.push((p.id, why));
+                    continue;
+                }
+            }
         }
         entry.ids.push(p.id);
     }
@@ -692,7 +862,7 @@ pub fn undo(cache: &Cache, store: &ProposalStore, batch: &str) -> Result<UndoRep
     let mut books: BTreeMap<i32, (Vec<i64>, Option<Vec<(String, String)>>, Vec<(String, String)>)> = BTreeMap::new();
     for p in &rows {
         let current = current_value(cache, p.book_id, &p.field);
-        if !matches!(&current, Ok(v) if value_text(v) == value_text(&p.new_value)) {
+        if !matches!(&current, Ok(v) if canon(&p.field, v) == canon(&p.field, &p.new_value)) {
             report.skipped += 1;
             continue;
         }
@@ -705,7 +875,7 @@ pub fn undo(cache: &Cache, store: &ProposalStore, batch: &str) -> Result<UndoRep
                     entry.1.insert(parse_identifiers(&raw))
                 }
             };
-            match value_text(&p.old_value) {
+            match canon(&p.field, &p.old_value) {
                 Some(old) => match ids.iter_mut().find(|(k, _)| k == kind) {
                     Some(slot) => slot.1 = old,
                     None => ids.push((kind.to_string(), old)),
@@ -713,7 +883,7 @@ pub fn undo(cache: &Cache, store: &ProposalStore, batch: &str) -> Result<UndoRep
                 None => ids.retain(|(k, _)| k != kind),
             }
         } else {
-            entry.2.push((p.field.clone(), value_text(&p.old_value).unwrap_or_default()));
+            entry.2.push((p.field.clone(), restore_value(&p.field, &p.old_value)));
         }
         entry.0.push(p.id);
     }
@@ -946,6 +1116,126 @@ mod tests {
         assert_eq!(store.get(&[ids[2]]).unwrap()[0].status, Status::Pending);
 
         assert_eq!(store.reject(&Selection::Filter(Filter::default()), "user").unwrap(), 1, "only the one still pending");
+    }
+
+    fn field_proposal(book_id: i32, field: &str, old: Value, new: Value, score: f32) -> NewProposal {
+        NewProposal { run_id: "match-1".into(), book_id, field: field.into(), old_value: old, new_value: new, source: "filename".into(), evidence: json!({"why": "test"}), score }
+    }
+
+    fn book_by(dir: &Path, cache: &Cache, title: &str, authors: &[&str]) -> i32 {
+        std::fs::write(dir.join(format!("{title}.pdf")), format!("%PDF-1.4 {title}")).unwrap();
+        let mut meta = lexmechanic_ebooks::metadata::MetaInformation::default();
+        meta.title = title.to_string();
+        meta.authors = authors.iter().map(|a| a.to_string()).collect();
+        cache.register_book_in_place(&format!("{title}.pdf"), &meta).unwrap()
+    }
+
+    #[test]
+    fn accepting_title_authors_and_series_writes_them_in_one_batch_and_undo_puts_them_back() {
+        let (dir, cache) = library();
+        let a = book_by(dir.path(), &cache, "scan0001", &["Unknown"]);
+        let store = store(&dir);
+        let modified_before = cache.field_for(a, "last_modified").unwrap();
+        let ids = store
+            .add(&[
+                field_proposal(a, "title", json!("scan0001"), json!("Red Tide"), 0.5),
+                field_proposal(a, "authors", json!(["Unknown"]), json!(["Kevin Crawford", "Ann Lee"]), 0.55),
+                field_proposal(a, "series", Value::Null, json!("Sine Nomine"), 0.4),
+                field_proposal(a, "series_index", json!(1.0), json!(3), 0.4),
+                field_proposal(a, "publisher", Value::Null, json!("Kevin Crawford Games"), 0.4),
+                field_proposal(a, "languages", Value::Null, json!(["eng"]), 0.4),
+                field_proposal(a, "pubdate", Value::Null, json!("2019-01-01T00:00:00+00:00"), 0.4),
+            ])
+            .unwrap();
+        assert_eq!(ids.added, 7, "{ids:?}");
+        let before = cache.backend.change_log().unwrap().entry_count();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let report = accept(&cache, &store, &Selection::Filter(Filter::default()), &HashMap::new(), "user").unwrap();
+        assert_eq!((report.applied, report.stale, report.failed), (7, 0, 0), "{report:?}");
+        assert_eq!(cache.backend.change_log().unwrap().entry_count() - before, 1, "one change-log batch");
+        assert_eq!(cache.author_names_for_book(a).unwrap(), vec!["Kevin Crawford", "Ann Lee"], "in the proposed order");
+        assert_eq!(cache.field_for(a, "author_sort").unwrap().unwrap(), "Crawford, Kevin & Lee, Ann", "author_sort follows the authors");
+        assert_eq!(cache.field_for(a, "series").unwrap().unwrap(), "Sine Nomine");
+        assert_eq!(cache.field_for(a, "series_index").unwrap().unwrap(), "3");
+        assert_eq!(cache.field_for(a, "publisher").unwrap().unwrap(), "Kevin Crawford Games");
+        assert_eq!(cache.field_for(a, "languages").unwrap().unwrap(), "eng");
+        assert!(cache.field_for(a, "pubdate").unwrap().unwrap().starts_with("2019-01-01"));
+        assert_ne!(cache.field_for(a, "last_modified").unwrap(), modified_before, "last_modified was bumped");
+
+        let undone = undo(&cache, &store, report.change_batch.as_deref().unwrap()).unwrap();
+        assert_eq!((undone.restored, undone.skipped, undone.failed), (7, 0, 0), "{undone:?}");
+        assert_eq!(cache.field_for(a, "title").unwrap().unwrap(), "scan0001");
+        assert_eq!(cache.author_names_for_book(a).unwrap(), vec!["Unknown"]);
+        assert_eq!(cache.field_for(a, "series").unwrap().unwrap_or_default(), "");
+        assert_eq!(cache.field_for(a, "publisher").unwrap().unwrap_or_default(), "");
+        assert_eq!(cache.field_for(a, "pubdate").unwrap().unwrap(), crate::cache::UNDEFINED_DATE);
+    }
+
+    #[test]
+    fn a_title_proposal_replaces_the_title_and_is_stale_when_the_title_moved() {
+        let (dir, cache) = library();
+        let (a, b) = (book_by(dir.path(), &cache, "scan0001", &[]), book_by(dir.path(), &cache, "scan0002", &[]));
+        let store = store(&dir);
+        let ids = store.add(&[field_proposal(a, "title", json!("scan0001"), json!("Red Tide"), 0.5), field_proposal(b, "title", json!("scan0002"), json!("Dune"), 0.5)]).unwrap().added_ids;
+        cache.set_field(b, "title", "Something Else").unwrap();
+        let report = accept(&cache, &store, &Selection::Ids(ids), &HashMap::new(), "user").unwrap();
+        assert_eq!((report.applied, report.stale), (1, 1), "{report:?}");
+        assert_eq!(cache.field_for(a, "title").unwrap().unwrap(), "Red Tide");
+        assert_eq!(cache.field_for(b, "title").unwrap().unwrap(), "Something Else");
+    }
+
+    #[test]
+    fn list_fields_are_compared_in_order_for_stale_detection() {
+        let (dir, cache) = library();
+        let (a, b, c) = (book_by(dir.path(), &cache, "a", &["Ann Lee", "Bo Chen"]), book_by(dir.path(), &cache, "b", &["Ann Lee", "Bo Chen"]), book_by(dir.path(), &cache, "c", &["Ann Lee", "Bo Chen"]));
+        let store = store(&dir);
+        let old = json!(["Ann Lee", "Bo Chen"]);
+        let ids = store.add(&[field_proposal(a, "authors", old.clone(), json!(["Dee Wu"]), 0.6), field_proposal(b, "authors", old.clone(), json!(["Dee Wu"]), 0.6), field_proposal(c, "authors", old.clone(), json!(["Dee Wu"]), 0.6)]).unwrap().added_ids;
+        // `b` has the same authors in the other order now; `c` lost one.
+        cache.set_field(b, "authors", "Bo Chen & Ann Lee").unwrap();
+        cache.set_field(c, "authors", "Ann Lee").unwrap();
+        let report = accept(&cache, &store, &Selection::Ids(ids.clone()), &HashMap::new(), "user").unwrap();
+        assert_eq!((report.applied, report.stale, report.stale_ids.clone()), (1, 2, vec![ids[1], ids[2]]), "{report:?}");
+        assert_eq!(cache.author_names_for_book(a).unwrap(), vec!["Dee Wu"]);
+        assert_eq!(cache.author_names_for_book(b).unwrap(), vec!["Bo Chen", "Ann Lee"], "left alone");
+    }
+
+    #[test]
+    fn values_the_engine_cannot_store_fail_the_proposal_not_the_batch() {
+        let (dir, cache) = library();
+        let a = book_by(dir.path(), &cache, "a", &["Ann Lee"]);
+        let store = store(&dir);
+        let ids = store
+            .add(&[field_proposal(a, "authors", json!(["Ann Lee"]), json!(["Barnes & Noble"]), 0.5), field_proposal(a, "pubdate", Value::Null, json!("1999"), 0.5), field_proposal(a, "title", json!("a"), json!("Fine Title"), 0.5), field_proposal(a, "rating", Value::Null, json!(5), 0.5)])
+            .unwrap()
+            .added_ids;
+        let report = accept(&cache, &store, &Selection::Ids(ids), &HashMap::new(), "user").unwrap();
+        assert_eq!((report.applied, report.failed), (1, 3), "{report:?}");
+        assert_eq!(cache.field_for(a, "title").unwrap().unwrap(), "Fine Title");
+        assert_eq!(cache.author_names_for_book(a).unwrap(), vec!["Ann Lee"]);
+    }
+
+    #[test]
+    fn the_other_alternative_and_the_catalog_answer_are_remembered() {
+        let (dir, cache) = library();
+        let a = book_by(dir.path(), &cache, "a", &[]);
+        let store = store(&dir);
+        let id = store.add(&[field_proposal(a, "title", json!("a"), json!("Red Tide"), 0.6)]).unwrap().added_ids[0];
+        store.add_alternative(id, json!({"value": "Red Tide (Revised)", "score": 0.4, "source": "catalog:openlibrary"})).unwrap();
+        store.add_alternative(id, json!({"value": "Red Tide (Revised)", "score": 0.45, "source": "catalog:openlibrary"})).unwrap();
+        let p = store.get(&[id]).unwrap().remove(0);
+        assert_eq!(p.evidence["alternatives"].as_array().unwrap().len(), 1, "the same value from the same source is kept once");
+        assert_eq!(p.evidence["alternatives"][0]["score"], 0.45);
+        assert_eq!(store.pending_for_books(&[a]).unwrap().get(&(a, "title".to_string())).map(|p| p.id), Some(id));
+        assert_eq!(store.counts(&Filter::default()).unwrap().by_field.get("title"), Some(&1));
+        assert!(store.catalog_get("openlibrary", "9780306406157").unwrap().is_none());
+        store.catalog_put("openlibrary", "9780306406157", "[]").unwrap();
+        assert_eq!(store.catalog_get("openlibrary", "9780306406157").unwrap().unwrap().1, "[]");
+        // Accepting the alternative writes it.
+        let mut chosen = HashMap::new();
+        chosen.insert(id, json!("Red Tide (Revised)"));
+        assert_eq!(accept(&cache, &store, &Selection::Ids(vec![id]), &chosen, "user").unwrap().applied, 1);
+        assert_eq!(cache.field_for(a, "title").unwrap().unwrap(), "Red Tide (Revised)");
     }
 
     #[test]

@@ -51,6 +51,18 @@ pub fn search(browser: &Browser, query: &GoogleBooksQuery) -> Result<Vec<Metadat
     search_at(browser, DEFAULT_BASE_URL, query)
 }
 
+/// Exact lookup of one ISBN (`isbn:` query), for bulk matching of a library
+/// against the catalog. Google's anonymous quota is small, so a caller should
+/// treat [`GoogleBooksError::Http`]`(429)` as "stop for today".
+pub fn by_isbn(browser: &Browser, isbn: &str) -> Result<Vec<MetadataCandidate>, GoogleBooksError> {
+    by_isbn_at(browser, DEFAULT_BASE_URL, isbn)
+}
+
+/// [`by_isbn`] against `base_url` (the full URL of a `volumes`-shaped endpoint).
+pub fn by_isbn_at(browser: &Browser, base_url: &str, isbn: &str) -> Result<Vec<MetadataCandidate>, GoogleBooksError> {
+    search_at(browser, base_url, &GoogleBooksQuery { isbn: Some(isbn.to_string()), ..Default::default() })
+}
+
 pub(crate) fn search_at(browser: &Browser, base_url: &str, query: &GoogleBooksQuery) -> Result<Vec<MetadataCandidate>, GoogleBooksError> {
     let q = build_query_string(query);
     let url = format!("{base_url}?q={}&maxResults=20", url_encode(&q));
@@ -231,6 +243,14 @@ mod tests {
         assert_eq!(c.identifiers.get("isbn10").map(String::as_str), Some("0441013597"));
         // http:// forced to https://.
         assert_eq!(c.cover_url.as_deref(), Some("https://books.google.com/books/content?id=abc123&printsec=frontcover&img=1&zoom=1"));
+    }
+
+    #[test]
+    fn by_isbn_returns_the_volume_for_an_isbn() {
+        let site = TestSite::start(FIXTURE);
+        let results = by_isbn_at(&dummy_browser(), &site.base_url(), "9780441013593").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].publisher.as_deref(), Some("Ace Books"));
     }
 
     #[test]

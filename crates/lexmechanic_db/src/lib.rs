@@ -28,6 +28,8 @@ pub mod pdf_worker;
 pub mod identifier_harvest;
 pub mod proposals;
 pub mod find_isbns;
+pub mod filename_metadata;
+pub mod match_metadata;
 pub mod absorb;
 pub mod enrich_batch;
 pub mod custom_columns;
