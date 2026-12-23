@@ -632,7 +632,7 @@ pub fn enrich_pending_except(cache: &Cache, options: &PipelineOptions, control: 
                 finish();
                 return out;
             };
-            let reply = pool.run(crate::pdf_worker::Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(cover_width), fingerprint: wants_fingerprint });
+            let reply = pool.run(crate::pdf_worker::Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(cover_width), fingerprint: wants_fingerprint, ..Default::default() });
             let out = match reply {
                 crate::pdf_worker::Reply::Done(resp) => {
                     if resp.unavailable || resp.error.is_some() {

@@ -37,7 +37,9 @@ import { createNamingController } from "../library/naming";
 import { createMirrorController } from "../library/mirror";
 import MirrorDialog from "./MirrorDialog.vue";
 import { createRetitleController } from "../library/retitle";
+import { createReviewController } from "../library/reviewQueue";
 import RetitleDialog from "./RetitleDialog.vue";
+import ReviewQueueDialog from "./ReviewQueueDialog.vue";
 import { defaultMergeDestination, type MergeOutcome } from "../library/merge";
 import { parseSnippetSegments } from "../library/snippets";
 import { similarBooksQuery } from "../library/query";
@@ -843,6 +845,20 @@ async function onRetitleChanged() {
   await libraryChanged();
 }
 
+// Review: the queue of metadata that automated steps (Find ISBNs in PDFs)
+// suggested, to accept or reject in bulk. State and rules are in
+// ../library/reviewQueue.ts. The queue's own controller outlives the dialog, so
+// a "Find ISBNs" job keeps its progress if the dialog is closed and reopened.
+const reviewController = createReviewController(undefined, { libraryChanged: () => void libraryChanged() });
+const reviewOpen = ref(false);
+const reviewStartFinder = ref(false);
+function openReview(startFinder = false) {
+  reviewStartFinder.value = startFinder;
+  // With a selection or a search on, "Find ISBNs" starts on those books rather than the whole library.
+  if (startFinder) reviewController.state.finder.scope = scope.ids.value.length > 0 ? "selected" : searchScopeActive.value ? "search" : "all";
+  reviewOpen.value = true;
+}
+
 // Opens the panel on the server's last scan, or scans if there is none.
 async function openDuplicates() {
   duplicatesOpen.value = true;
@@ -1062,6 +1078,8 @@ const actionHandlers: Partial<Record<LibraryActionId, () => void>> = {
   "organize-files": () => void openOrganize(),
   "file-naming": () => openNaming(),
   "export-copy": () => openMirror(),
+  "review-queue": () => openReview(false),
+  "find-isbns": () => openReview(true),
   "fix-titles": () => openRetitle("all"),
   "fix-titles-selected": () => openRetitle("selected"),
   "map-metadata": () => {
@@ -1140,6 +1158,8 @@ const HIDDEN_IN_FTS_MODE: ReadonlySet<LibraryActionId> = new Set<LibraryActionId
   "organize-files",
   "export-copy",
   "fix-titles",
+  "review-queue",
+  "find-isbns",
   "map-metadata",
   "browse-annotations",
   "pick-random",
@@ -2182,6 +2202,7 @@ function onHelpRun(id: LibraryActionId) {
     <MirrorDialog v-if="mirrorOpen" :controller="mirrorController" :selected-ids="organizeSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" @close="mirrorOpen = false" />
     <NamingDialog v-if="namingOpen" :controller="namingController" :sample-ids="namingSampleIds" :selected-count="organizeSelection.length" @close="namingOpen = false" @apply="applyNaming" />
     <OrganizeDialog v-if="organizeOpen" :controller="organizeController" :selected-ids="organizeSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" @close="organizeOpen = false" @changed="onDuplicatesChanged" />
+    <ReviewQueueDialog v-if="reviewOpen" :controller="reviewController" :selected-ids="scope.ids.value" :search-ids="searchScopeIds" :search-active="searchScopeActive" :start-finder="reviewStartFinder" @close="reviewOpen = false" />
     <RetitleDialog v-if="retitleOpen" :controller="retitleController" :selected-ids="retitleSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" @close="retitleOpen = false" @changed="onRetitleChanged" />
 
     <MergeBooksDialog v-if="mergeOpen" :books="mergeBooksList" :dest="mergeDest" @close="mergeOpen = false" @merged="onMerged" />

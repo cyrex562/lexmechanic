@@ -652,6 +652,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("change_log/", "the log itself"),
     ("fts/", "the full-text-search sidecar db, rebuilt from book files"),
     ("notes/", "the notes sidecar db, already its own store"),
+    ("proposals.rs", "the review-queue sidecar db; accepting a proposal writes the library through set_fields_per_book, which the log covers"),
 ];
 
 /// Non-test functions containing a mutating statement, as `file::fn`.

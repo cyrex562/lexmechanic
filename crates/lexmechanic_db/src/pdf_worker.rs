@@ -77,6 +77,10 @@ pub struct Request {
     /// Compute the page/text fingerprint.
     #[serde(default)]
     pub fingerprint: bool,
+    /// Return the text of the pages that carry identifiers (see
+    /// [`crate::identifier_harvest::identifier_page_indices`]).
+    #[serde(default)]
+    pub identifier_text: bool,
 }
 
 /// The Info strings of a PDF.
@@ -114,6 +118,12 @@ pub struct Response {
     /// A fingerprint was asked for and could not be made (the file opened).
     #[serde(default)]
     pub fingerprint_error: Option<String>,
+    /// The document's page count, when `identifier_text` was asked for.
+    #[serde(default)]
+    pub page_count: Option<usize>,
+    /// The text of the identifier pages, when `identifier_text` was asked for.
+    #[serde(default)]
+    pub identifier_pages: Option<Vec<crate::identifier_harvest::PageText>>,
 }
 
 impl Response {
@@ -141,6 +151,23 @@ pub fn handle(req: &Request) -> Response {
                 match crate::pdf_similarity::fingerprint_sampled(&sampled) {
                     Ok(fp) => out.fingerprint = Some(fp),
                     Err(e) => out.fingerprint_error = Some(format!("{e:#}")),
+                }
+            }
+            if req.identifier_text {
+                // A second open: cheap next to reading the pages, and it keeps
+                // the fingerprint's page choice separate from this one.
+                let chosen = std::cell::Cell::new(Vec::new());
+                let sampled = lexmechanic_ebooks::pdf::rasterize::sample_pdf_from_path(Path::new(&req.path), 1, |n| {
+                    let pages = crate::identifier_harvest::identifier_page_indices(n);
+                    chosen.set(pages.clone());
+                    (Vec::new(), pages)
+                });
+                match sampled {
+                    Ok(sampled) => {
+                        out.page_count = Some(sampled.page_count);
+                        out.identifier_pages = Some(chosen.take().into_iter().zip(sampled.text).map(|(index, text)| crate::identifier_harvest::PageText { index, text }).collect());
+                    }
+                    Err(e) => out.error = Some(e.to_string()),
                 }
             }
         }

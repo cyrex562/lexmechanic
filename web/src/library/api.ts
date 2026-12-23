@@ -756,7 +756,7 @@ export interface LibraryJobProgress {
 
 export interface LibraryJob<R = unknown> {
   id: number;
-  kind: "scan" | "enrich" | "hash_backfill" | "pdf_fingerprint" | "merge_exact" | "import" | "dedupe" | "resolve" | "prepare" | "absorb" | "unabsorb" | "copy" | "organize" | "undo_organize" | "retitle" | "undo_retitle" | "mirror" | "mirror_plan" | "check_library" | "restore_run";
+  kind: "scan" | "enrich" | "hash_backfill" | "pdf_fingerprint" | "merge_exact" | "import" | "dedupe" | "resolve" | "prepare" | "absorb" | "unabsorb" | "copy" | "organize" | "undo_organize" | "retitle" | "undo_retitle" | "mirror" | "mirror_plan" | "check_library" | "restore_run" | "find_isbns";
   /** `interrupted`: the server process ended while it ran (read back from `.lexmechanic/jobs.json`). */
   state: "running" | "finished" | "cancelled" | "failed" | "interrupted";
   /** Interrupted and able to continue by itself: POST `/<resume_route>/default`. */
@@ -971,6 +971,8 @@ export function describeJobProgress(p: LibraryJobProgress): string {
       return "Comparing every book in the library…";
     case "describing":
       return `Preparing groups… ${n(p.seen)} of ${n(p.total)}`;
+    case "finding ISBNs":
+      return `Reading PDF pages for ISBNs… ${n(p.enriched)} of ${n(p.total)} books · ${n(p.added)} found${p.errors ? ` · ${n(p.errors)} could not be read` : ""}`;
     case "retitling":
       return `Fixing titles… ${n(p.seen)} of ${n(p.total)} books`;
     case "resolving":
@@ -2620,4 +2622,165 @@ export function saveNaming(folderTemplate: string, fileTemplate: string): Promis
 /** Runs the templates over up to 5 books (those given, else spread over the library). */
 export function previewNaming(folderTemplate: string, fileTemplate: string, bookIds?: number[]): Promise<{ previews: NamingPreview[]; combined: string }> {
   return jsonFetch("/naming-preview/default", { ...JSON_POST, body: JSON.stringify({ folder_template: folderTemplate, file_template: fileTemplate, ...(bookIds && bookIds.length > 0 ? { book_ids: bookIds } : {}) }) });
+}
+
+// ----- Review queue (`/proposals`, `POST /find-isbns`) ---------------------
+
+export type ProposalStatus = "pending" | "accepted" | "rejected" | "superseded" | "stale";
+
+/** One candidate value a proposal offers besides its top one. */
+export interface ProposalAlternative {
+  value: unknown;
+  score: number;
+  page?: number;
+  snippet?: string;
+}
+
+export interface ProposalEvidence {
+  /** Text around the match, with the matched value in `[square brackets]`. */
+  snippet?: string;
+  /** 1-based. */
+  page?: number;
+  occurrences?: number;
+  alternatives?: ProposalAlternative[];
+}
+
+export interface Proposal {
+  id: number;
+  run_id: string;
+  book_id: number;
+  /** `identifiers:isbn`, later `title`, `authors`, `publisher`. */
+  field: string;
+  old_value: unknown;
+  new_value: unknown;
+  /** `pdf-text`, ... */
+  source: string;
+  evidence: ProposalEvidence;
+  /** 0..1 */
+  score: number;
+  status: ProposalStatus;
+  created: number;
+  decided: number | null;
+  batch: string | null;
+  decided_by: "user" | "auto" | null;
+  title: string;
+  authors: string[];
+}
+
+/** Which proposals. `minScore` is inclusive, `maxScore` exclusive. */
+export interface ProposalFilter {
+  status?: ProposalStatus | "all";
+  source?: string;
+  field?: string;
+  minScore?: number;
+  maxScore?: number;
+}
+
+export interface ProposalCounts {
+  by_status: Record<string, number>;
+  by_source: Record<string, number>;
+}
+
+export interface ProposalPage {
+  total: number;
+  offset: number;
+  limit: number;
+  items: Proposal[];
+  counts: ProposalCounts;
+}
+
+export interface AcceptReport {
+  applied: number;
+  /** The book changed since the proposal was made, so nothing was written. */
+  stale: number;
+  failed: number;
+  /** Names the accept for `undoProposals`; null when nothing was written. */
+  change_batch: string | null;
+  applied_ids: number[];
+  stale_ids: number[];
+  failures: [number, string][];
+  skipped: number;
+}
+
+export interface UndoProposalsReport {
+  restored: number;
+  skipped: number;
+  failed: number;
+}
+
+/** What the "Find ISBNs" job found. */
+export interface FindIsbnsReport {
+  run_id: string;
+  in_scope: number;
+  already_examined: number;
+  examined: number;
+  proposed: number;
+  auto_accepted: number;
+  not_proposed_again: number;
+  needs_ocr: number;
+  no_isbn_found: number;
+  failed_count: number;
+  failed: [string, string][];
+  missing_count: number;
+  cancelled: boolean;
+}
+
+function filterParams(f: ProposalFilter): URLSearchParams {
+  const qs = new URLSearchParams();
+  if (f.status) qs.set("status", f.status);
+  if (f.source) qs.set("source", f.source);
+  if (f.field) qs.set("field", f.field);
+  if (f.minScore !== undefined) qs.set("min_score", String(f.minScore));
+  if (f.maxScore !== undefined) qs.set("max_score", String(f.maxScore));
+  return qs;
+}
+
+/** The server's filter object (the `filter` of accept and reject), from the screen's. */
+export function proposalFilterBody(f: ProposalFilter): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (f.source) body.source = f.source;
+  if (f.field) body.field = f.field;
+  if (f.minScore !== undefined) body.min_score = f.minScore;
+  if (f.maxScore !== undefined) body.max_score = f.maxScore;
+  return body;
+}
+
+/** One page of proposals, best score first, with the counts for the tabs. */
+export function fetchProposals(filter: ProposalFilter, offset: number, limit: number): Promise<ProposalPage> {
+  const qs = filterParams(filter);
+  qs.set("offset", String(offset));
+  qs.set("limit", String(limit));
+  return jsonFetch<ProposalPage>(`/proposals/default?${qs.toString()}`);
+}
+
+export type ProposalSelection = { ids: number[] } | { filter: ProposalFilter };
+
+function selectionBody(sel: ProposalSelection): Record<string, unknown> {
+  return "ids" in sel ? { ids: sel.ids } : { filter: proposalFilterBody(sel.filter) };
+}
+
+/** Accepts proposals: writes them, in one batch. `chosen` maps a proposal id to the alternative to write instead. */
+export function acceptProposals(sel: ProposalSelection, chosen: Record<number, unknown> = {}): Promise<AcceptReport> {
+  return jsonFetch<AcceptReport>("/proposals/accept/default", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...selectionBody(sel), chosen }) });
+}
+
+/** Rejects proposals: the same value is not proposed for that book again. */
+export function rejectProposals(sel: ProposalSelection): Promise<{ rejected: number }> {
+  return jsonFetch("/proposals/reject/default", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(selectionBody(sel)) });
+}
+
+/** Puts back what an accept wrote and returns its proposals to the queue. */
+export function undoProposals(changeBatch: string): Promise<UndoProposalsReport> {
+  return jsonFetch("/proposals/undo/default", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ change_batch: changeBatch }) });
+}
+
+/** Which PDFs "Find ISBNs" reads: the listed books, or every book (those with a PDF and no ISBN). */
+export type FindIsbnsScope = { bookIds: number[] } | { all: true };
+
+/** Reads the identifier pages of PDFs without an ISBN, as a job, and queues what it finds for review. */
+export function findIsbns(scope: FindIsbnsScope, options: { autoAcceptAbove?: number; rescan?: boolean }, handlers: LibraryJobHandlers<FindIsbnsReport> = {}): Promise<FindIsbnsReport> {
+  const body: Record<string, unknown> = { scope: "all" in scope ? { all: true } : { book_ids: scope.bookIds } };
+  if (options.autoAcceptAbove !== undefined) body.auto_accept_above = options.autoAcceptAbove;
+  if (options.rescan) body.rescan = true;
+  return runLibraryJob<FindIsbnsReport>("/find-isbns/default", handlers, body);
 }

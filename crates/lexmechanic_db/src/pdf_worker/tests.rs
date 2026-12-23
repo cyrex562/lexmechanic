@@ -60,7 +60,7 @@ pub(crate) fn fake_pool(workers: usize, timeout: Duration) -> Pool {
 }
 
 fn request(path: &str) -> Request {
-    Request { id: 0, path: path.to_string(), cover_width: Some(600), fingerprint: true }
+    Request { id: 0, path: path.to_string(), cover_width: Some(600), fingerprint: true, ..Default::default() }
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn the_worker_agrees_with_the_in_process_reader_on_a_real_pdf() {
 
     // `child_entry` falls through to the real `handle` for this name.
     let pool = fake_pool(1, Duration::from_secs(120));
-    let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(lexmechanic_ebooks::pdf::rasterize::scan_cover_width()), fingerprint: true }) else { panic!("no answer") };
+    let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(lexmechanic_ebooks::pdf::rasterize::scan_cover_width()), fingerprint: true, ..Default::default() }) else { panic!("no answer") };
     assert!(resp.error.is_none(), "{:?}", resp.error);
 
     assert_eq!(resp.fingerprint.as_ref(), Some(&crate::pdf_similarity::fingerprint_file(&path).unwrap()), "same fingerprint as in-process");

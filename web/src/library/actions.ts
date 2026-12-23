@@ -108,6 +108,8 @@ export type LibraryActionId =
   | "check-library"
   | "find-duplicates"
   | "resolve-duplicates"
+  | "review-queue"
+  | "find-isbns"
   | "organize-files"
   | "file-naming"
   | "export-copy"
@@ -175,6 +177,8 @@ export const LIBRARY_ACTIONS: LibraryAction[] = [
   { id: "check-library", label: "Check library…", group: "library", requires: "none", toolbar: true, primary: true, icon: "reports", tooltip: "Look for missing or stray files" },
   { id: "find-duplicates", label: "Find duplicates…", group: "library", requires: "none", toolbar: true, primary: true, icon: "merge", tooltip: "Find books that look like duplicates" },
   { id: "resolve-duplicates", label: "Resolve…", group: "library", requires: "none", icon: "merge", tooltip: "Apply one rule to every duplicate group: keep the best copy, trash or merge the rest" },
+  { id: "review-queue", label: "Review…", group: "library", requires: "none", icon: "reports", tooltip: "Review the metadata that automated steps suggested (ISBNs read from PDF pages): accept or reject in bulk, and undo" },
+  { id: "find-isbns", label: "Find ISBNs in PDFs…", group: "library", requires: "none", icon: "fts", tooltip: "Read the ISBN off the pages of PDFs that have none and queue it for review" },
   { id: "map-metadata", label: "Map authors/tags…", group: "library", requires: "none", toolbar: true, icon: "tags", tooltip: "Rewrite authors or tags in bulk" },
   { id: "browse-annotations", label: "Annotations…", group: "library", requires: "none", toolbar: true, icon: "highlight", tooltip: "Browse highlights and notes" },
   { id: "pick-random", label: "Random book", group: "library", requires: "none", toolbar: true, icon: "random", tooltip: "Jump to a random book" },
@@ -472,8 +476,8 @@ export const TOOLBAR_LAYOUT: ToolbarItem[] = [
   // what is left over. Convert, Read/View and Fetch news are in "More".
   { kind: "split", id: "add-books", menu: ["add-folder"] },
   { kind: "separator" },
-  { kind: "split", id: "find-duplicates", menu: ["compare-duplicates", "merge-books", "resolve-duplicates"] },
-  { kind: "split", id: "organize-files", label: "Organize", menu: ["file-naming", "fix-titles", "export-copy"] },
+  { kind: "split", id: "find-duplicates", menu: ["compare-duplicates", "merge-books", "resolve-duplicates", "review-queue"] },
+  { kind: "split", id: "organize-files", label: "Organize", menu: ["file-naming", "fix-titles", "find-isbns", "export-copy"] },
   { kind: "separator" },
   { kind: "split", id: "edit-metadata", menu: ["fetch-metadata", "replace-cover", "cover-from-pdf", "-", "bulk-edit", "map-metadata", "-", "test-template"] },
   { kind: "split", id: "delete-book", label: "Move to Trash", menu: ["trash"] },
