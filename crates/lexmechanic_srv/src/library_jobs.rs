@@ -144,6 +144,10 @@ pub enum JobKind {
     /// proposal for review (`POST /find-isbns`). Resumes by itself: the books it
     /// has examined are remembered.
     FindIsbns,
+    /// Propose titles, authors and the rest from file names and the online
+    /// catalogs, into the review queue (`POST /match-metadata`). Resumes by
+    /// itself like [`JobKind::FindIsbns`].
+    MatchMetadata,
 }
 
 impl JobKind {
@@ -180,6 +184,7 @@ impl JobKind {
             JobKind::RestoreRun => "restore_run",
             JobKind::MirrorPlan => "mirror_plan",
             JobKind::FindIsbns => "find_isbns",
+            JobKind::MatchMetadata => "match_metadata",
         }
     }
 
@@ -206,6 +211,7 @@ impl JobKind {
             JobKind::RestoreRun,
             JobKind::MirrorPlan,
             JobKind::FindIsbns,
+            JobKind::MatchMetadata,
         ]
         .into_iter()
         .find(|k| k.name() == name)
@@ -222,6 +228,7 @@ impl JobKind {
             JobKind::HashBackfill => Some("hash-backfill"),
             JobKind::PdfFingerprint => Some("pdf-fingerprint"),
             JobKind::FindIsbns => Some("find-isbns"),
+            JobKind::MatchMetadata => Some("match-metadata"),
             JobKind::Prepare => Some("prepare-library"),
             _ => None,
         }
@@ -504,6 +511,8 @@ pub struct JobParams {
     pub mirror_request: Option<(String, lexmechanic_db::mirror::MirrorOptions)>,
     /// Scope and options of a [`JobKind::FindIsbns`] job.
     pub find_isbns: Option<lexmechanic_db::find_isbns::FindIsbnsOptions>,
+    /// Scope and options of a [`JobKind::MatchMetadata`] job.
+    pub match_metadata: Option<lexmechanic_db::match_metadata::MatchMetadataOptions>,
 }
 
 /// The approved titles of a retitle run and what to do besides setting them.
@@ -559,6 +568,20 @@ impl JobParams {
                 map.insert("auto_accept_above".into(), json!(above));
             }
             if find.rescan {
+                map.insert("rescan".into(), json!(true));
+            }
+        }
+        if let Some(m) = &self.match_metadata {
+            if let Some(ids) = &m.book_ids {
+                map.insert("book_count".into(), json!(ids.len()));
+            }
+            let sources: Vec<&str> = [(m.filename, "filename"), (m.catalog, "catalog")].into_iter().filter(|(on, _)| *on).map(|(_, n)| n).collect();
+            map.insert("sources".into(), json!(sources));
+            map.insert("only_junk".into(), json!(m.only_junk));
+            if let Some(above) = m.auto_accept_above {
+                map.insert("auto_accept_above".into(), json!(above));
+            }
+            if m.rescan {
                 map.insert("rescan".into(), json!(true));
             }
         }
@@ -720,6 +743,10 @@ fn run(cache: &Cache, kind: JobKind, options: &PipelineOptions, control: &JobCon
         JobKind::FindIsbns => {
             let request = params.find_isbns.clone().unwrap_or_default();
             Ok(serde_json::to_value(lexmechanic_db::find_isbns::find_isbns(cache, options, control, &request)?)?)
+        }
+        JobKind::MatchMetadata => {
+            let request = params.match_metadata.clone().unwrap_or_default();
+            Ok(serde_json::to_value(lexmechanic_db::match_metadata::match_metadata(cache, options, control, &request)?)?)
         }
         JobKind::MergeExact => Ok(serde_json::to_value(lexmechanic_db::merge::execute_content_merges(cache, &params.merge_plan, params.keep_duplicate_formats, control))?),
         JobKind::Dedupe => crate::duplicates::run_job(cache, params.dedupe_min.unwrap_or(lexmechanic_db::dedupe::Strength::Fuzzy), control),

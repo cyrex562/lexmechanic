@@ -68,6 +68,19 @@ pub fn search(browser: &Browser, query: &OpenLibraryQuery) -> Result<Vec<Metadat
     search_at(browser, DEFAULT_SEARCH_BASE_URL, query)
 }
 
+/// Exact lookup of one ISBN, for bulk matching of a library against the
+/// catalog. Open Library's search takes `isbn=` as an exact key, so this is
+/// the same request as [`search`] with only the ISBN set -- named separately so
+/// callers say what they mean, and so a test can aim it at a local server.
+pub fn by_isbn(browser: &Browser, isbn: &str) -> Result<Vec<MetadataCandidate>, OpenLibraryError> {
+    by_isbn_at(browser, DEFAULT_SEARCH_BASE_URL, isbn)
+}
+
+/// [`by_isbn`] against `base_url` (the full URL of a `search.json`-shaped endpoint).
+pub fn by_isbn_at(browser: &Browser, base_url: &str, isbn: &str) -> Result<Vec<MetadataCandidate>, OpenLibraryError> {
+    search_at(browser, base_url, &OpenLibraryQuery { isbn: Some(isbn.to_string()), ..Default::default() })
+}
+
 pub(crate) fn search_at(browser: &Browser, base_url: &str, query: &OpenLibraryQuery) -> Result<Vec<MetadataCandidate>, OpenLibraryError> {
     let url = format!("{base_url}?{}&fields={FIELDS}&limit=20", build_query_params(query));
     let resp = browser.open_novisit(&url, &OpenOptions::default())?;
@@ -222,6 +235,33 @@ mod tests {
         assert_eq!(c.cover_url.as_deref(), Some("https://covers.openlibrary.org/b/id/11481354-L.jpg?default=false"));
         assert_eq!(c.description, None);
         assert_eq!(c.rating, None);
+    }
+
+    #[test]
+    fn by_isbn_asks_for_the_isbn_alone_and_a_server_error_is_an_http_error() {
+        let site = TestSite::start(FIXTURE);
+        let results = by_isbn_at(&dummy_browser(), &site.base_url(), "9780441013593").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title.as_deref(), Some("Dune"));
+
+        // A 429 is reported as such, so a caller can stop instead of retrying.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream: TcpStream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).is_err() || l.trim().is_empty() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let err = by_isbn_at(&dummy_browser(), &format!("http://{addr}/search.json"), "9780441013593").unwrap_err();
+        assert!(matches!(err, OpenLibraryError::Http(429)), "{err:?}");
     }
 
     #[test]

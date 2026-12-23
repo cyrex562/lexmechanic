@@ -1,5 +1,6 @@
-//! The review queue's routes ([`lexmechanic_db::proposals`]) and the job that
-//! fills it with ISBNs ([`lexmechanic_db::find_isbns`]).
+//! The review queue's routes ([`lexmechanic_db::proposals`]) and the jobs that
+//! fill it: ISBNs ([`lexmechanic_db::find_isbns`]) and titles, authors and the
+//! rest from file names and the online catalogs ([`lexmechanic_db::match_metadata`]).
 //!
 //! - `POST /find-isbns/{library_id}` `{scope?, auto_accept_above?, rescan?, pdf_workers?}`
 //!   -- starts a `find_isbns` job (202; progress and the report at
@@ -8,13 +9,22 @@
 //!   `auto_accept_above` (0..=1) writes the proposals scoring at least that
 //!   with a clear lead; the rest wait in the queue. An empty body is the
 //!   resume route's: the whole library, no auto-accept.
+//! - `POST /match-metadata/{library_id}` `{scope?, sources?, only_junk?, auto_accept_above?, rescan?, filename_pattern?}`
+//!   -- starts a `match_metadata` job (202, polled at `/library-jobs/{id}` like
+//!   the above). `sources` is a list of `"filename"` and `"catalog"` (default
+//!   both; the catalog source asks Open Library and Google Books about books
+//!   that have an ISBN, at most a request a second). `only_junk` (default true)
+//!   limits the filename guesses to books whose title or author is junk.
+//!   `filename_pattern` overrides the `filename_pattern` preference (an empty
+//!   string ignores it). The proposals are fields `title`, `authors`,
+//!   `publisher`, `pubdate`, `series`, `series_index`, `languages`.
 //! - `GET /proposals/{library_id}?status=&source=&field=&run_id=&book_id=&min_score=&max_score=&offset=&limit=`
 //!   -- `{total, offset, limit, items, counts}`, best score first. `status` is
 //!   `pending` (default), `accepted`, `rejected`, `superseded`, `stale` or
 //!   `all`. `min_score` is inclusive and `max_score` exclusive. Each item is
 //!   the proposal plus the book's `title` and `authors`. `counts` are
-//!   `{by_status, by_source}`: statuses counted over the other filters and
-//!   sources over the other filters, so the tabs keep their numbers.
+//!   `{by_status, by_source, by_field}`: each counted over the other filters,
+//!   so the tabs and the Source and Field menus keep their numbers.
 //! - `POST /proposals/accept/{library_id}` `{ids}` or `{filter}` (every pending
 //!   proposal matching a filter, so accepting 5,000 sends no ids), plus
 //!   optionally `chosen: {"<id>": value}` to write one of a proposal's
@@ -35,6 +45,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use lexmechanic_db::find_isbns::FindIsbnsOptions;
+use lexmechanic_db::match_metadata::MatchMetadataOptions;
 use lexmechanic_db::proposals::{self, Filter, ProposalStore, Selection, Status};
 
 use crate::errors::ServerError;
@@ -66,13 +77,13 @@ pub struct FindIsbnsBody {
     pub pdf_workers: Option<usize>,
 }
 
-fn started(started: Started) -> Response {
+fn started(started: Started, kind: &str) -> Response {
     let (job, already) = match started {
         Started::New(job) => (job, false),
         Started::AlreadyRunning(job) => (job, true),
         Started::Busy(active) => return (StatusCode::CONFLICT, Json(json!({"error": format!("a {} job is already running on this library", active.kind.name()), "job_id": active.id, "kind": active.kind.name()}))).into_response(),
     };
-    (StatusCode::ACCEPTED, Json(json!({"job_id": job.id, "kind": "find_isbns", "state": "running", "already_running": already, "status_url": format!("/library-jobs/{}", job.id)}))).into_response()
+    (StatusCode::ACCEPTED, Json(json!({"job_id": job.id, "kind": kind, "state": "running", "already_running": already, "status_url": format!("/library-jobs/{}", job.id)}))).into_response()
 }
 
 /// `POST /find-isbns/{library_id}`.
@@ -91,7 +102,61 @@ pub async fn find_isbns(State(state): State<AppState>, Path(library_id): Path<St
         }
     }
     let params = JobParams { find_isbns: Some(FindIsbnsOptions { book_ids, auto_accept_above: body.auto_accept_above, rescan: body.rescan }), pdf_workers: body.pdf_workers, ..Default::default() };
-    Ok(started(library_jobs::start_with(cache, JobKind::FindIsbns, None, params)))
+    Ok(started(library_jobs::start_with(cache, JobKind::FindIsbns, None, params), "find_isbns"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MatchMetadataBody {
+    pub scope: Option<ScopeBody>,
+    pub sources: Option<Vec<String>>,
+    pub only_junk: Option<bool>,
+    pub auto_accept_above: Option<f32>,
+    pub rescan: bool,
+    pub filename_pattern: Option<String>,
+}
+
+/// `POST /match-metadata/{library_id}`.
+pub async fn match_metadata(State(state): State<AppState>, Path(library_id): Path<String>, body: Bytes) -> Result<Response, ServerError> {
+    let cache = library_cache(&state, &library_id)?;
+    let body: MatchMetadataBody = if body.iter().all(u8::is_ascii_whitespace) { MatchMetadataBody::default() } else { serde_json::from_slice(&body).map_err(|e| ServerError::BadRequest(format!("bad request body: {e}")))? };
+    let book_ids = match body.scope {
+        Some(ScopeBody { book_ids: Some(_), all: true }) => return Err(ServerError::BadRequest("give book_ids or all, not both".into())),
+        Some(ScopeBody { book_ids: Some(ids), .. }) if ids.is_empty() => return Err(ServerError::BadRequest("book_ids is empty: nothing to match".into())),
+        Some(ScopeBody { book_ids: Some(ids), .. }) => Some(ids),
+        _ => None,
+    };
+    if let Some(above) = body.auto_accept_above {
+        if !(0.0..=1.0).contains(&above) {
+            return Err(ServerError::BadRequest("auto_accept_above must be between 0 and 1".into()));
+        }
+    }
+    let (mut filename, mut catalog) = (true, true);
+    if let Some(sources) = &body.sources {
+        for s in sources {
+            if s != "filename" && s != "catalog" {
+                return Err(ServerError::BadRequest(format!("unknown source {s:?}: use filename or catalog")));
+            }
+        }
+        filename = sources.iter().any(|s| s == "filename");
+        catalog = sources.iter().any(|s| s == "catalog");
+        if !filename && !catalog {
+            return Err(ServerError::BadRequest("choose at least one source: filename or catalog".into()));
+        }
+    }
+    // The preference applies unless the request says otherwise; an invalid
+    // pattern is the caller's to fix, so it is refused here, not mid-job.
+    let filename_pattern = match body.filename_pattern {
+        Some(p) => Some(p),
+        None if filename => Some(lexmechanic_utils::config::CONFIG.get_prefs().filename_pattern),
+        None => None,
+    };
+    if let Some(p) = filename_pattern.as_deref().filter(|p| !p.trim().is_empty()) {
+        regex::Regex::new(p).map_err(|e| ServerError::BadRequest(format!("filename_pattern is not a valid regular expression: {e}")))?;
+    }
+    let request = MatchMetadataOptions { book_ids, filename, catalog, only_junk: body.only_junk.unwrap_or(true), auto_accept_above: body.auto_accept_above, rescan: body.rescan, filename_pattern, ..Default::default() };
+    let params = JobParams { match_metadata: Some(request), ..Default::default() };
+    Ok(started(library_jobs::start_with(cache, JobKind::MatchMetadata, None, params), "match_metadata"))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -385,5 +450,73 @@ mod tests {
             assert_eq!(job["report"]["in_scope"], 1, "{job}");
             assert_eq!(job["report"]["proposed"], 0);
         }
+    }
+
+    async fn finish(router: &axum::Router, started: &Value) -> Value {
+        let id = started["job_id"].as_u64().unwrap();
+        let mut job = Value::Null;
+        for _ in 0..600 {
+            job = call(router, "GET", &format!("/library-jobs/{id}"), None).await.1;
+            if job["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        job
+    }
+
+    #[tokio::test]
+    async fn match_metadata_validates_its_request_runs_as_a_job_and_its_proposals_are_accepted_by_the_same_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, router) = app(dir.path());
+        let a = add(dir.path(), &cache, "Dragon Heist Adventure Guide", "Untitled");
+        let _fine = add(dir.path(), &cache, "Dune", "Dune");
+
+        for body in [
+            json!({"scope": {"book_ids": [1], "all": true}}),
+            json!({"scope": {"book_ids": []}}),
+            json!({"auto_accept_above": 2}),
+            json!({"sources": ["telepathy"]}),
+            json!({"sources": []}),
+            json!({"filename_pattern": "(unclosed"}),
+        ] {
+            assert_eq!(call(&router, "POST", "/match-metadata/default", Some(body.clone())).await.0, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        // `filename_pattern: ""` keeps the test off the real preferences file.
+        let (status, started) = call(&router, "POST", "/match-metadata/default", Some(json!({"sources": ["filename"], "filename_pattern": ""}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        assert_eq!(started["kind"], "match_metadata");
+        let job = finish(&router, &started).await;
+        assert_eq!((job["state"].as_str(), job["kind"].as_str()), (Some("finished"), Some("match_metadata")), "{job}");
+        assert_eq!((job["report"]["in_scope"].as_i64(), job["report"]["proposed"].as_i64()), (Some(2), Some(1)), "{job}");
+
+        let (_, listed) = call(&router, "GET", "/proposals/default?field=title", None).await;
+        assert_eq!(listed["total"], 1);
+        assert_eq!((listed["items"][0]["new_value"].as_str(), listed["items"][0]["source"].as_str()), (Some("Dragon Heist Adventure Guide"), Some("filename")), "{listed}");
+        assert_eq!(listed["items"][0]["evidence"]["matched_on"], "filename");
+        assert_eq!(listed["counts"]["by_field"]["title"], 1, "the Field menu counts: {listed}");
+
+        let id = listed["items"][0]["id"].as_i64().unwrap();
+        let (status, accepted) = call(&router, "POST", "/proposals/accept/default", Some(json!({"ids": [id]}))).await;
+        assert_eq!((status, accepted["applied"].as_i64()), (StatusCode::OK, Some(1)), "{accepted}");
+        assert_eq!(cache.field_for(a, "title").unwrap().unwrap(), "Dragon Heist Adventure Guide");
+    }
+
+    #[tokio::test]
+    async fn an_authors_proposal_is_listed_as_a_list_and_accepted_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, router) = app(dir.path());
+        let a = add(dir.path(), &cache, "a", "Alpha");
+        ProposalStore::open(dir.path())
+            .unwrap()
+            .add(&[NewProposal { run_id: "match-1".into(), book_id: a, field: "authors".into(), old_value: json!(["Ann Author"]), new_value: json!(["Kevin Crawford", "Ann Lee"]), source: "filename".into(), evidence: json!({"why": "test"}), score: 0.5 }])
+            .unwrap();
+        let (_, listed) = call(&router, "GET", "/proposals/default?field=authors", None).await;
+        assert_eq!(listed["items"][0]["new_value"], json!(["Kevin Crawford", "Ann Lee"]));
+        let (_, accepted) = call(&router, "POST", "/proposals/accept/default", Some(json!({"filter": {"field": "authors"}}))).await;
+        assert_eq!(accepted["applied"], 1, "{accepted}");
+        assert_eq!(cache.author_names_for_book(a).unwrap(), vec!["Kevin Crawford", "Ann Lee"]);
+        assert_eq!(cache.field_for(a, "author_sort").unwrap().unwrap(), "Crawford, Kevin & Lee, Ann");
     }
 }

@@ -2624,7 +2624,7 @@ export function previewNaming(folderTemplate: string, fileTemplate: string, book
   return jsonFetch("/naming-preview/default", { ...JSON_POST, body: JSON.stringify({ folder_template: folderTemplate, file_template: fileTemplate, ...(bookIds && bookIds.length > 0 ? { book_ids: bookIds } : {}) }) });
 }
 
-// ----- Review queue (`/proposals`, `POST /find-isbns`) ---------------------
+// ----- Review queue (`/proposals`, `POST /find-isbns`, `POST /match-metadata`) -----
 
 export type ProposalStatus = "pending" | "accepted" | "rejected" | "superseded" | "stale";
 
@@ -2634,6 +2634,9 @@ export interface ProposalAlternative {
   score: number;
   page?: number;
   snippet?: string;
+  /** The source that proposed it, when it is not the proposal's own. */
+  source?: string;
+  why?: string;
 }
 
 export interface ProposalEvidence {
@@ -2643,13 +2646,27 @@ export interface ProposalEvidence {
   page?: number;
   occurrences?: number;
   alternatives?: ProposalAlternative[];
+  /** What made it (match metadata): `filename` or `isbn`. */
+  matched_on?: string;
+  /** A sentence saying why this value was proposed. */
+  why?: string;
+  /** The ISBN a catalog was asked about. */
+  isbn?: string;
+  /** What the catalog calls the book. */
+  catalog_title?: string;
+  /** 1 minus how alike the catalog title and the book's own name are; absent when nothing was compared. */
+  distance?: number;
+  /** The file name a guess was read from. */
+  file?: string;
+  /** Other sources that proposed the same value. */
+  agreed_with?: string[];
 }
 
 export interface Proposal {
   id: number;
   run_id: string;
   book_id: number;
-  /** `identifiers:isbn`, later `title`, `authors`, `publisher`. */
+  /** `identifiers:isbn`, `title`, `authors`, `publisher`, `pubdate`, `series`, `series_index`, `languages`. */
   field: string;
   old_value: unknown;
   new_value: unknown;
@@ -2679,6 +2696,8 @@ export interface ProposalFilter {
 export interface ProposalCounts {
   by_status: Record<string, number>;
   by_source: Record<string, number>;
+  /** Counted over the other filters; absent from an older server. */
+  by_field?: Record<string, number>;
 }
 
 export interface ProposalPage {
@@ -2783,4 +2802,36 @@ export function findIsbns(scope: FindIsbnsScope, options: { autoAcceptAbove?: nu
   if (options.autoAcceptAbove !== undefined) body.auto_accept_above = options.autoAcceptAbove;
   if (options.rescan) body.rescan = true;
   return runLibraryJob<FindIsbnsReport>("/find-isbns/default", handlers, body);
+}
+
+/** What the "Match metadata" job did. */
+export interface MatchMetadataReport {
+  run_id: string;
+  in_scope: number;
+  already_examined: number;
+  examined: number;
+  proposed: number;
+  auto_accepted: number;
+  by_source: Record<string, number>;
+  not_proposed_again: number;
+  kept_existing: number;
+  skipped_not_junk: number;
+  no_guess: number;
+  no_isbn: number;
+  catalog: { requests: number; cache_hits: number; not_found: number; failed: number; google_quota_exceeded: boolean; open_library_stopped: boolean; unreachable: boolean; skipped_stopped: number };
+  cancelled: boolean;
+}
+
+export type MatchMetadataSource = "filename" | "catalog";
+
+/** Proposes titles, authors and the rest from file names and the online catalogs, as a job, into the review queue. */
+export function matchMetadata(
+  scope: FindIsbnsScope,
+  options: { sources: MatchMetadataSource[]; onlyJunk: boolean; autoAcceptAbove?: number; rescan?: boolean },
+  handlers: LibraryJobHandlers<MatchMetadataReport> = {},
+): Promise<MatchMetadataReport> {
+  const body: Record<string, unknown> = { scope: "all" in scope ? { all: true } : { book_ids: scope.bookIds }, sources: options.sources, only_junk: options.onlyJunk };
+  if (options.autoAcceptAbove !== undefined) body.auto_accept_above = options.autoAcceptAbove;
+  if (options.rescan) body.rescan = true;
+  return runLibraryJob<MatchMetadataReport>("/match-metadata/default", handlers, body);
 }

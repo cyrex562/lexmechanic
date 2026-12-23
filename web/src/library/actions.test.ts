@@ -418,7 +418,7 @@ describe("the workflow toolbar", () => {
       return s && s.kind === "split" ? s.menu : [];
     };
     expect(menuOf("find-duplicates")).toEqual(["compare-duplicates", "merge-books", "resolve-duplicates", "review-queue"]);
-    expect(menuOf("organize-files")).toEqual(["file-naming", "fix-titles", "find-isbns", "export-copy"]);
+    expect(menuOf("organize-files")).toEqual(["file-naming", "fix-titles", "find-isbns", "match-metadata", "export-copy"]);
   });
 
   it("no longer gives Convert, Read or Fetch news a slot of their own", () => {

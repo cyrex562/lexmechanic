@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { acceptProposals, fetchProposals, findIsbns, proposalFilterBody, rejectProposals, undoProposals } from "./api";
-import type { AcceptReport, FindIsbnsReport, Proposal, ProposalPage } from "./api";
+import { acceptProposals, fetchProposals, findIsbns, matchMetadata, proposalFilterBody, rejectProposals, undoProposals } from "./api";
+import type { AcceptReport, FindIsbnsReport, MatchMetadataReport, Proposal, ProposalPage } from "./api";
 import { dismissToast, runToastAction, toastState } from "./deleteFlow";
 import {
   authorsLine,
@@ -9,6 +9,8 @@ import {
   createReviewController,
   describeAccept,
   describeFindIsbnsReport,
+  describeMatchReport,
+  displayField,
   displayIsbn,
   displayValue,
   fieldLabel,
@@ -42,6 +44,23 @@ const proposal = (id: number, over: Partial<Proposal> = {}): Proposal => ({
 });
 
 const page = (items: Proposal[], over: Partial<ProposalPage> = {}): ProposalPage => ({ total: items.length, offset: 0, limit: 200, items, counts: { by_status: { pending: items.length, accepted: 2 }, by_source: { "pdf-text": items.length } }, ...over });
+const matchReport = (over: Partial<MatchMetadataReport> = {}): MatchMetadataReport => ({
+  run_id: "match-1",
+  in_scope: 10,
+  already_examined: 0,
+  examined: 10,
+  proposed: 7,
+  auto_accepted: 0,
+  by_source: { filename: 4, "catalog:openlibrary": 3 },
+  not_proposed_again: 0,
+  kept_existing: 0,
+  skipped_not_junk: 0,
+  no_guess: 0,
+  no_isbn: 0,
+  catalog: { requests: 3, cache_hits: 1, not_found: 0, failed: 0, google_quota_exceeded: false, open_library_stopped: false, unreachable: false, skipped_stopped: 0 },
+  cancelled: false,
+  ...over,
+});
 const accepted = (over: Partial<AcceptReport> = {}): AcceptReport => ({ applied: 1, stale: 0, failed: 0, change_batch: "acc-1", applied_ids: [1], stale_ids: [], failures: [], skipped: 0, ...over });
 
 function fakeApi(over: Partial<ReviewApi> = {}): ReviewApi {
@@ -51,6 +70,7 @@ function fakeApi(over: Partial<ReviewApi> = {}): ReviewApi {
     rejectProposals: vi.fn(async () => ({ rejected: 1 })),
     undoProposals: vi.fn(async () => ({ restored: 1, skipped: 0, failed: 0 })),
     findIsbns: vi.fn(async () => ({ run_id: "fix-2", in_scope: 3, already_examined: 0, examined: 3, proposed: 2, auto_accepted: 0, not_proposed_again: 0, needs_ocr: 1, no_isbn_found: 0, failed_count: 0, failed: [], missing_count: 0, cancelled: false }) as FindIsbnsReport),
+    matchMetadata: vi.fn(async () => matchReport()),
     ...over,
   };
 }
@@ -326,6 +346,120 @@ describe("the Find ISBNs job", () => {
     expect(api.findIsbns).toHaveBeenCalledWith({ all: true }, { autoAcceptAbove: undefined, rescan: false }, expect.anything());
     expect(c.state.finder.error).toContain("already running");
     expect(c.state.finder.phase).toBe("done");
+  });
+});
+
+describe("several fields per book", () => {
+  const fields = () =>
+    page([
+      proposal(1, { book_id: 7, field: "title", old_value: "Untitled", new_value: "Red Tide", source: "filename", evidence: { why: "x", matched_on: "filename" }, score: 0.55 }),
+      proposal(2, { book_id: 7, field: "authors", old_value: ["Unknown"], new_value: ["Kevin Crawford", "Ann Lee"], source: "catalog:openlibrary", score: 0.9 }),
+      proposal(3, { book_id: 8, field: "title", old_value: "Scan", new_value: "Dune", source: "filename", score: 0.5 }),
+    ]);
+
+  it("shows list values as 'A & B', dates by year, and a field filter that narrows the server request", async () => {
+    expect(displayField("authors", ["A", "B"])).toBe("A & B");
+    expect(displayField("authors", [])).toBe("—");
+    expect(displayField("pubdate", "2019-01-01T00:00:00+00:00")).toBe("2019");
+    expect(displayField("pubdate", "2019-05-17T00:00:00+00:00")).toBe("2019-05-17");
+    expect(displayField("languages", ["eng", "fra"])).toBe("eng, fra");
+    expect(displayField("identifiers:isbn", "9780306406157")).toBe("978-0306406157");
+    expect(displayField("series_index", 3)).toBe("3");
+    expect(fieldLabel("pubdate")).toBe("Published");
+    expect(fieldLabel("series_index")).toBe("Series number");
+
+    const api = fakeApi({ fetchProposals: vi.fn(async () => ({ ...fields(), counts: { by_status: { pending: 3 }, by_source: {}, by_field: { title: 2, authors: 1 } } })) });
+    const c = createReviewController(api);
+    await c.load();
+    await c.setField("authors");
+    expect(c.filter()).toMatchObject({ status: "pending", field: "authors" });
+    expect(api.fetchProposals).toHaveBeenLastCalledWith(expect.objectContaining({ field: "authors" }), 0, 200);
+    expect(c.state.counts.by_field).toEqual({ title: 2, authors: 1 });
+    // "Accept all High" stays inside the chosen field.
+    expect(highFilter("", "any", "authors")).toEqual({ status: "pending", field: "authors", minScore: 0.8 });
+    expect(highFilter("", "any")).toEqual({ status: "pending", minScore: 0.8 });
+  });
+
+  it("accepts every loaded field of one book in one request, with the alternatives picked for them", async () => {
+    const api = fakeApi({ fetchProposals: vi.fn(async () => fields()) });
+    const c = createReviewController(api);
+    await c.load();
+    expect(c.rowsOfBook(7).map((p) => p.id)).toEqual([1, 2]);
+    c.choose(c.state.items[0], "Red Tide (Revised)");
+    await c.acceptBook(7);
+    expect(api.acceptProposals).toHaveBeenCalledTimes(1);
+    expect(api.acceptProposals).toHaveBeenCalledWith({ ids: [1, 2] }, { 1: "Red Tide (Revised)" });
+  });
+});
+
+describe("the Match metadata job", () => {
+  it("describes what it did, source by source, and what it could not do", () => {
+    expect(describeMatchReport(matchReport())).toBe("7 suggestions for 10 books · 4 from File name, 3 from Open Library · catalog: 3 asked, 1 remembered, 0 unknown");
+    const text = describeMatchReport(matchReport({ proposed: 1, auto_accepted: 1, skipped_not_junk: 4, no_guess: 2, no_isbn: 3, kept_existing: 1, catalog: { requests: 0, cache_hits: 0, not_found: 0, failed: 2, google_quota_exceeded: true, open_library_stopped: false, unreachable: false, skipped_stopped: 1 } }));
+    expect(text).toContain("1 suggestion for 10 books");
+    expect(text).toContain("1 accepted automatically");
+    expect(text).toContain("4 skipped: title and author look fine");
+    expect(text).toContain("2 file names said nothing usable");
+    expect(text).toContain("3 have no ISBN to look up");
+    expect(text).toContain("Google Books quota used up");
+    expect(text).toContain("2 lookups failed");
+    expect(describeMatchReport(matchReport({ examined: 0, proposed: 0, already_examined: 5, by_source: {} }))).toContain("nothing new to look at (5 books already looked at)");
+    expect(describeMatchReport(matchReport({ cancelled: true }))).toContain("stopped early");
+  });
+
+  it("runs with the scope, sources and options chosen, shows progress, reports, and reloads the queue", async () => {
+    const api = fakeApi({
+      matchMetadata: vi.fn(async (_scope, _options, handlers) => {
+        handlers?.onStart?.(9);
+        handlers?.onProgress?.({ id: 9, kind: "match_metadata", state: "running", progress: { phase: "matching metadata", cancelled: false, total: 10, seen: 0, hashed: 0, added: 2, already_known: 0, ignored: 0, enriched: 4, errors: 0, bytes_hashed: 0 }, report: null, error: null });
+        return matchReport({ auto_accepted: 2 });
+      }),
+    });
+    const changed = vi.fn();
+    const c = createReviewController(api, { libraryChanged: changed });
+    c.state.matcher.scope = "selected";
+    c.state.matcher.catalog = false;
+    c.state.matcher.onlyJunk = false;
+    c.state.matcher.autoAccept = true;
+    c.state.matcher.autoAcceptAbove = 0.85;
+    await c.startMatcher([4, 5]);
+    expect(api.matchMetadata).toHaveBeenCalledWith({ bookIds: [4, 5] }, { sources: ["filename"], onlyJunk: false, autoAcceptAbove: 0.85, rescan: false }, expect.anything());
+    expect(c.state.matcher.phase).toBe("done");
+    expect(c.state.matcher.report?.proposed).toBe(7);
+    expect(changed).toHaveBeenCalled();
+    expect(api.fetchProposals).toHaveBeenCalled();
+  });
+
+  it("needs a source, and shows a failure", async () => {
+    const api = fakeApi({ matchMetadata: vi.fn(async () => Promise.reject(new Error("409 a scan job is already running"))) });
+    const c = createReviewController(api);
+    c.state.matcher.filename = false;
+    c.state.matcher.catalog = false;
+    await c.startMatcher([]);
+    expect(api.matchMetadata).not.toHaveBeenCalled();
+    expect(c.state.matcher.error).toContain("at least one source");
+    c.state.matcher.catalog = true;
+    await c.startMatcher([]);
+    expect(api.matchMetadata).toHaveBeenCalledWith({ all: true }, { sources: ["catalog"], onlyJunk: true, autoAcceptAbove: undefined, rescan: false }, expect.anything());
+    expect(c.state.matcher.error).toContain("already running");
+  });
+
+  it("is started by the real request with its options", async () => {
+    const calls: { url: string; body?: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, body: init?.body ? JSON.parse(init.body as string) : undefined });
+        const body = url.startsWith("/library-jobs/") ? { id: 7, state: "finished", progress: {}, report: { run_id: "r" }, error: null } : { job_id: 7 };
+        return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    try {
+      await matchMetadata({ bookIds: [1, 2] }, { sources: ["filename", "catalog"], onlyJunk: true, autoAcceptAbove: 0.9, rescan: true });
+      expect(calls[0]).toEqual({ url: "/match-metadata/default", body: { scope: { book_ids: [1, 2] }, sources: ["filename", "catalog"], only_junk: true, auto_accept_above: 0.9, rescan: true } });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
