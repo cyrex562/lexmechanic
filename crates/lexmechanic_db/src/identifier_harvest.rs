@@ -218,10 +218,45 @@ pub fn harvest_pdf(pool: Option<&crate::pdf_worker::Pool>, path: &std::path::Pat
 /// Every sighting has already passed the checksum, so this judges only where
 /// the number sits.
 pub fn score_sighting(s: &IsbnSighting<'_>) -> f32 {
-    // TODO(human): score a sighting from its context. See the module doc and
-    // the tests below for the cases that matter.
-    let _ = s;
-    0.5
+    let before = s.before.to_lowercase();
+    let after = s.after.to_lowercase();
+    let around = format!("{before} {after}");
+    // The label sits right before the number: "ISBN", "ISBN-13:", "ISBN 13".
+    let label_window: String = before.chars().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect();
+    let on_a_back_page = s.page + BACK_PAGES >= s.page_count && s.page >= FRONT_PAGES;
+
+    // Additive from a neutral base, so each signal's weight reads on its own
+    // and a reviewer can follow why a score is what it is.
+    let mut score: f32 = 0.35;
+    if label_window.contains("isbn") {
+        score += 0.30;
+    }
+    const COPYRIGHT_PAGE: &[&str] = &["©", "copyright", "all rights reserved", "printed in", "published by", "first published", "first edition", "library of congress", "cataloging-in-publication", "cataloguing"];
+    if COPYRIGHT_PAGE.iter().any(|w| around.contains(w)) {
+        score += 0.20;
+    }
+    // Other books' ISBNs: reading lists, adverts, catalogs.
+    const OTHER_BOOKS: &[&str] = &["bibliography", "references", "further reading", "also available", "also by", "see also", "other titles", "available from", "catalog", "catalogue", "recommended"];
+    if OTHER_BOOKS.iter().any(|w| around.contains(w)) {
+        score -= 0.35;
+    }
+    if s.page < 6 {
+        score += 0.10;
+    } else if on_a_back_page {
+        score -= 0.05;
+    }
+    score -= match s.isbns_on_page {
+        0..=2 => 0.0, // a print + ebook pair is normal
+        3 => 0.10,
+        _ => 0.25,
+    };
+    // A label naming the digital edition fits a PDF best; a print-only label
+    // is still likely this book, just another edition of it.
+    let label_after: String = after.chars().take(24).collect();
+    if ["ebook", "e-book", "pdf", "electronic", "digital"].iter().any(|w| label_after.contains(w)) {
+        score += 0.05;
+    }
+    score.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
