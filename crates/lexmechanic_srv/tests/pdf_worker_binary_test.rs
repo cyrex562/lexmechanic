@@ -19,7 +19,7 @@ fn the_worker_binary_reads_a_real_pdf_like_the_in_process_reader() {
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lexmechanic_ebooks/tests/data/two-page.pdf");
     let pool = pool();
-    let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(600), fingerprint: true }) else { panic!("the worker did not answer") };
+    let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(600), fingerprint: true, ..Default::default() }) else { panic!("the worker did not answer") };
     assert!(resp.error.is_none(), "{:?}", resp.error);
     assert_eq!(resp.fingerprint, Some(lexmechanic_db::pdf_similarity::fingerprint_file(&path).unwrap()));
     assert!(resp.cover().is_some_and(|c| c.starts_with(&[0xFF, 0xD8])), "a JPEG cover");
@@ -32,7 +32,7 @@ fn the_worker_binary_reports_an_unreadable_file_without_dying() {
     std::fs::write(&path, b"not a pdf at all").unwrap();
     let pool = pool();
     for _ in 0..2 {
-        let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(600), fingerprint: true }) else { panic!("the worker did not answer") };
+        let Reply::Done(resp) = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: Some(600), fingerprint: true, ..Default::default() }) else { panic!("the worker did not answer") };
         assert!(resp.error.is_some() || resp.unavailable, "{resp:?}");
     }
     assert_eq!(pool.started.load(std::sync::atomic::Ordering::Relaxed), 1, "the same worker served both");

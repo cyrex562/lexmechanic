@@ -26,6 +26,8 @@ pub mod resolve;
 pub mod pdf_similarity;
 pub mod pdf_worker;
 pub mod identifier_harvest;
+pub mod proposals;
+pub mod find_isbns;
 pub mod absorb;
 pub mod enrich_batch;
 pub mod custom_columns;

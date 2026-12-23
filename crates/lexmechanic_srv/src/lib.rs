@@ -212,6 +212,7 @@ pub mod library_mirror;
 pub mod organize_library;
 pub mod library_folders;
 pub mod retitle_library;
+pub mod review_queue;
 pub mod import_folder;
 pub mod render_endpoints;
 pub mod save_to_disk;
@@ -430,6 +431,11 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/retitle-library/{library_id}", post(retitle_library::retitle))
         .route("/unretitle-library/{library_id}", post(retitle_library::unretitle))
         .route("/retitle-runs/{library_id}", get(retitle_library::runs))
+        .route("/find-isbns/{library_id}", post(review_queue::find_isbns))
+        .route("/proposals/{library_id}", get(review_queue::list))
+        .route("/proposals/accept/{library_id}", post(review_queue::accept))
+        .route("/proposals/reject/{library_id}", post(review_queue::reject))
+        .route("/proposals/undo/{library_id}", post(review_queue::undo))
         .route("/trash/{library_id}", get(library_trash::list))
         .route("/trash/restore/{library_id}", post(library_trash::restore))
         .route("/trash/delete/{library_id}", post(library_trash::delete))

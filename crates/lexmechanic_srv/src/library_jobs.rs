@@ -40,6 +40,8 @@
 //!   detection: scan, hash backfill, PDF fingerprints, duplicate scan, with
 //!   the stage persisted so a rerun resumes (`?restart=true` starts over);
 //!   `GET /prepare-library/{library_id}` says which stage it stands at
+//! - `POST /find-isbns/{library_id}` -- read ISBNs off PDF pages and queue them as
+//!   proposals; the review queue's routes are in [`crate::review_queue`]
 //! - `POST /import-folder/{library_id}` -- copy a folder tree in ([`crate::import_folder`])
 //! - `GET /absorbable-libraries/{library_id}`, `POST /absorb-library/{library_id}`,
 //!   `POST /unabsorb-library/{library_id}` -- bring a calibre library nested in
@@ -138,6 +140,10 @@ pub enum JobKind {
     CheckLibrary,
     /// Put a resolve run's trashed books back (`POST /duplicates/runs/.../restore`).
     RestoreRun,
+    /// Read the ISBN off the pages of PDFs that have none and queue it as a
+    /// proposal for review (`POST /find-isbns`). Resumes by itself: the books it
+    /// has examined are remembered.
+    FindIsbns,
 }
 
 impl JobKind {
@@ -173,6 +179,7 @@ impl JobKind {
             JobKind::CheckLibrary => "check_library",
             JobKind::RestoreRun => "restore_run",
             JobKind::MirrorPlan => "mirror_plan",
+            JobKind::FindIsbns => "find_isbns",
         }
     }
 
@@ -198,6 +205,7 @@ impl JobKind {
             JobKind::CheckLibrary,
             JobKind::RestoreRun,
             JobKind::MirrorPlan,
+            JobKind::FindIsbns,
         ]
         .into_iter()
         .find(|k| k.name() == name)
@@ -213,6 +221,7 @@ impl JobKind {
             JobKind::Enrich => Some("enrich-library"),
             JobKind::HashBackfill => Some("hash-backfill"),
             JobKind::PdfFingerprint => Some("pdf-fingerprint"),
+            JobKind::FindIsbns => Some("find-isbns"),
             JobKind::Prepare => Some("prepare-library"),
             _ => None,
         }
@@ -493,6 +502,8 @@ pub struct JobParams {
     pub mirror: Option<Arc<lexmechanic_db::mirror::MirrorPlan>>,
     /// The target and options a [`JobKind::MirrorPlan`] job plans.
     pub mirror_request: Option<(String, lexmechanic_db::mirror::MirrorOptions)>,
+    /// Scope and options of a [`JobKind::FindIsbns`] job.
+    pub find_isbns: Option<lexmechanic_db::find_isbns::FindIsbnsOptions>,
 }
 
 /// The approved titles of a retitle run and what to do besides setting them.
@@ -539,6 +550,17 @@ impl JobParams {
         }
         if let Some(retitle) = &self.retitle {
             map.insert("book_count".into(), json!(retitle.items.len()));
+        }
+        if let Some(find) = &self.find_isbns {
+            if let Some(ids) = &find.book_ids {
+                map.insert("book_count".into(), json!(ids.len()));
+            }
+            if let Some(above) = find.auto_accept_above {
+                map.insert("auto_accept_above".into(), json!(above));
+            }
+            if find.rescan {
+                map.insert("rescan".into(), json!(true));
+            }
         }
         if let Some(plan) = &self.mirror {
             map.insert("target".into(), json!(plan.target.display().to_string()));
@@ -695,6 +717,10 @@ fn run(cache: &Cache, kind: JobKind, options: &PipelineOptions, control: &JobCon
         JobKind::Enrich => Ok(serde_json::to_value(lexmechanic_db::scan_pipeline::enrich_pending(cache, options, control)?)?),
         JobKind::HashBackfill => Ok(serde_json::to_value(lexmechanic_db::scan_pipeline::backfill_hashes(cache, options, control)?)?),
         JobKind::PdfFingerprint => Ok(serde_json::to_value(lexmechanic_db::pdf_similarity::fingerprint_pdfs(cache, options, control)?)?),
+        JobKind::FindIsbns => {
+            let request = params.find_isbns.clone().unwrap_or_default();
+            Ok(serde_json::to_value(lexmechanic_db::find_isbns::find_isbns(cache, options, control, &request)?)?)
+        }
         JobKind::MergeExact => Ok(serde_json::to_value(lexmechanic_db::merge::execute_content_merges(cache, &params.merge_plan, params.keep_duplicate_formats, control))?),
         JobKind::Dedupe => crate::duplicates::run_job(cache, params.dedupe_min.unwrap_or(lexmechanic_db::dedupe::Strength::Fuzzy), control),
         JobKind::Resolve => {
