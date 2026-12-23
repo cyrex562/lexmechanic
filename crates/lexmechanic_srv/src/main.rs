@@ -4,15 +4,16 @@
 //! pools, GUI-embedded server lifecycle) is out of scope for now; this
 //! is just enough to run [`lexmechanic_srv::router`] over TCP.
 //!
-//! `--add-user`/`--remove-user`/`--list-users`/`--set-readonly`/
-//! `--change-password` are convenience flags for this binary, a
-//! narrow subset of `manage_users_cli.py`'s real subcommands
-//! (`add`/`remove`/`list`/`readonly`/`chpass`) -- backed by the same
-//! real `UserManager` methods those subcommands use. Not ported:
-//! `change_set_password` (`is_allowed_to_change_password_via_http`/
-//! `set_allowed_to_change_password_via_http` need the `misc_data`
-//! column `users.rs` doesn't expose yet) and `libraries` (per-library
-//! restriction, no multi-library support anywhere in this crate).
+//! `lexmechanic_srv users add|remove|passwd|list|readonly` manages logins (see
+//! `lexmechanic_srv::users_cli`): a narrow subset of `manage_users_cli.py`'s real
+//! subcommands, with the password read from stdin or a prompt, never from argv.
+//! Not ported: `change_set_password` (`is_allowed_to_change_password_via_http`
+//! needs the `misc_data` column `users.rs` doesn't expose yet) and `libraries`
+//! (per-library restriction, which this crate does not enforce).
+//!
+//! Remote access -- `--trusted-host`, `--trusted-proxy`, `--listen-on` beyond
+//! loopback -- is configured by flags alone; see `docs/REMOTE_ACCESS.md`. The
+//! server refuses to start in those modes when there is no user to log in as.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use clap::Parser;
 
 use lexmechanic_db::cache::Cache;
-use lexmechanic_srv::{auth::AuthGate, opts::ServerOptions, router, users::UserManager, AppState};
+use lexmechanic_srv::{opts::ServerOptions, router, AppState};
 
 #[derive(Parser)]
 #[command(about = "Lexmechanic content server")]
@@ -40,24 +41,6 @@ struct Cli {
     /// folder's own name (`library_broker::library_id_from_path`).
     #[arg(long = "library")]
     extra_libraries: Vec<PathBuf>,
-    /// Add a user (NAME:PASSWORD) to the user database and exit, rather than starting the server
-    #[arg(long)]
-    add_user: Option<String>,
-    /// Modifier for --add-user: give the new user only read access
-    #[arg(long)]
-    readonly: bool,
-    /// Remove a user from the user database and exit
-    #[arg(long)]
-    remove_user: Option<String>,
-    /// List all usernames in the user database and exit
-    #[arg(long)]
-    list_users: bool,
-    /// Set/reset/toggle/show whether a user is readonly (NAME:set|reset|toggle|show) and exit
-    #[arg(long)]
-    set_readonly: Option<String>,
-    /// Change a user's password (NAME:PASSWORD) and exit
-    #[arg(long)]
-    change_password: Option<String>,
     /// Path to a real Piper .onnx voice model (its sibling .json config is used automatically) -- enables the reader's "Read aloud" TTS feature (issue #756) when set
     #[arg(long)]
     tts_voice: Option<PathBuf>,
@@ -82,61 +65,13 @@ fn userdb_path(cli: &Cli) -> PathBuf {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `users` is a subcommand of its own, parsed before the server's positional
+    // library argument can swallow it.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("users") {
+        return lexmechanic_srv::users_cli::run(args.into_iter().skip(2), &mut lexmechanic_srv::users_cli::StdPasswords, &mut std::io::stdout());
+    }
     let cli = Cli::parse();
-
-    if cli.list_users {
-        let users = UserManager::new(&userdb_path(&cli))?;
-        for name in users.all_user_names() {
-            println!("{name}");
-        }
-        return Ok(());
-    }
-
-    if let Some(name) = &cli.remove_user {
-        let users = UserManager::new(&userdb_path(&cli))?;
-        if !users.remove_user(name) {
-            anyhow::bail!("No such user: {name:?}");
-        }
-        println!("Removed user {name:?}");
-        return Ok(());
-    }
-
-    if let Some(spec) = &cli.set_readonly {
-        let (name, op) = spec.split_once(':').ok_or_else(|| anyhow::anyhow!("--set-readonly expects NAME:set|reset|toggle|show"))?;
-        let users = UserManager::new(&userdb_path(&cli))?;
-        if !users.has_user(name) {
-            anyhow::bail!("No such user: {name:?}");
-        }
-        let val = match op {
-            "toggle" => !users.is_readonly(name),
-            "set" => true,
-            "reset" => false,
-            "show" => {
-                println!("{}", if users.is_readonly(name) { "set" } else { "reset" });
-                return Ok(());
-            }
-            other => anyhow::bail!("{other} is an unknown operation (expected set, reset, toggle, or show)"),
-        };
-        users.set_readonly(name, val);
-        println!("Readonly for {name:?} is now {}", if val { "set" } else { "reset" });
-        return Ok(());
-    }
-
-    if let Some(spec) = &cli.change_password {
-        let (name, pw) = spec.split_once(':').ok_or_else(|| anyhow::anyhow!("--change-password expects NAME:PASSWORD"))?;
-        let users = UserManager::new(&userdb_path(&cli))?;
-        users.change_password(name, pw).map_err(|e| anyhow::anyhow!(e))?;
-        println!("Changed password for {name:?}");
-        return Ok(());
-    }
-
-    if let Some(spec) = &cli.add_user {
-        let (name, pw) = spec.split_once(':').ok_or_else(|| anyhow::anyhow!("--add-user expects NAME:PASSWORD"))?;
-        let users = UserManager::new(&userdb_path(&cli))?;
-        users.add_user(name, pw, cli.readonly).map_err(|e| anyhow::anyhow!(e))?;
-        println!("Added user {name:?}");
-        return Ok(());
-    }
 
     let cache = Arc::new(Cache::new(&cli.library_path)?);
     // Load the field snapshot now, in the background, rather than on the first
@@ -169,12 +104,10 @@ async fn main() -> anyhow::Result<()> {
         });
     };
     expire_on_start(cache.clone());
-    let auth = if cli.opts.auth {
-        let users = UserManager::new(&userdb_path(&cli))?;
-        Some(Arc::new(AuthGate::new(users, "Lexmechanic".to_string(), cli.opts.ban_for, cli.opts.ban_after)))
-    } else {
-        None
-    };
+    // Login is required for `--auth`, a trusted host, or a listen address beyond
+    // loopback -- and the server refuses to start in those modes with nobody to
+    // log in as, rather than coming up locked or, worse, open.
+    let auth = lexmechanic_srv::auth::build_gate(&cli.opts, &userdb_path(&cli))?;
     let port = cli.opts.port;
     // Loopback unless the user asked otherwise (`--listen-on`) or turned on
     // `--auth`, which is the sign they mean to expose it.
@@ -265,9 +198,13 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("Note: --use-bonjour ignored: the server listens on loopback only ({listen_on})");
     }
     let library_name = cli.library_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Lexmechanic Library".to_string());
+    let state_opts = state.opts.clone();
     let app = router(state);
     let addr: SocketAddr = format!("{listen_on}:{port}").parse()?;
     println!("Lexmechanic content server listening on http://{addr}");
+    for host in lexmechanic_srv::trust::trusted_hosts(&state_opts) {
+        println!("trusted host: {host} (login required)");
+    }
 
     // Kept alive for the life of the process (see lexmechanic_srv::bonjour's
     // own doc) -- unregisters on Drop, i.e. when main() returns.

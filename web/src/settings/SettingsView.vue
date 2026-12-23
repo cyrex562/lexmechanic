@@ -8,6 +8,7 @@ import { describeUnsaved, dirtySections, SECTION_LABEL, type SectionKey } from "
 import { getMinChars, setMinChars } from "../library/fieldValues";
 import { getSkin, setSkin, SKINS, type Skin } from "../library/skin";
 import { isTauri, tauriInvoke } from "../tauri";
+import RemoteAccessSettings from "./RemoteAccessSettings.vue";
 import { activeRules, COLORING_RULES_PROFILE, DEFAULT_COLORING_RULES, type ColoringRule, type ColoringRulesPrefs } from "../library/coloringRules";
 import { fetchPluginCatalog, inspectPlugin, installFromCatalog, installPlugin, listPlugins, removePlugin, setPluginEnabled, type CatalogPlugin, type InstalledPlugin, getEmailAccount, saveEmailAccount, type EmailAccount } from "../library/api";
 import { DEFAULT_KEYMAP, DEFAULT_LIBRARY_PREFS, DEFAULT_READER_PREFS, DEFAULT_TOOLBAR_PREFS, fetchProfile, KEYMAP_ACTION_LABELS, KEYMAP_PROFILE, LIBRARY_PREFS_PROFILE, READER_PREFS_PROFILE, saveProfile, TOOLBAR_ACTIONS, TOOLBAR_PREFS_PROFILE, type KeymapAction, type KeymapPrefs, type LibraryPrefs, type ReaderPrefs, type ToolbarActionId, type ToolbarPrefs } from "./api";
@@ -410,7 +411,7 @@ const navSections = computed(() => {
   if (pluginsAvailable.value) list.push({ id: "auto-add", label: "Auto-add folder" });
   list.push({ id: "colors", label: "Row colors", key: "colors" }, { id: "email", label: "Email", key: "email" });
   if (pluginsAvailable.value) list.push({ id: "plugins", label: "Plugins" });
-  if (showAppSettings.value) list.push({ id: "app", label: "App" });
+  if (showAppSettings.value) list.push({ id: "remote", label: "Remote access" }, { id: "app", label: "App" });
   return list;
 });
 // Scroll-spy: the nav marks the section the page is in. A click names its section directly and
@@ -717,6 +718,11 @@ async function toggleAutoReopen() {
           </li>
         </ul>
         <p v-else class="hint">No plugins installed.</p>
+      </section>
+
+      <section v-if="showAppSettings" id="settings-remote" class="pane">
+        <h3>Remote access</h3>
+        <RemoteAccessSettings />
       </section>
 
       <section v-if="showAppSettings" id="settings-app" class="pane">

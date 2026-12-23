@@ -21,6 +21,9 @@
 //!    literal, single-label name or `.local` name is accepted, since the user
 //!    reaches it by whatever address the LAN gives it -- but still never a
 //!    public DNS name, which is what a rebinding attack needs.
+//!    A `--trusted-host` (the public name a reverse proxy such as `tailscale
+//!    serve` forwards under) is accepted with **any port, or none**: the proxy
+//!    sends `Host: box.tailnet.ts.net` without one.
 //! 2. **Origin.** For anything but `GET`/`HEAD`/`OPTIONS` (and for WebSocket
 //!    upgrades), an `Origin` header, when present, must be this server's own
 //!    origin or one of the Tauri webview origins. `Origin: null` is refused.
@@ -46,6 +49,9 @@ const TAURI_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost", 
 pub fn effective_listen_on(opts: &ServerOptions) -> String {
     match &opts.listen_on {
         Some(addr) => addr.clone(),
+        // Published through a proxy on this machine (`tailscale serve`): the
+        // proxy is the only thing that should reach the server directly.
+        None if !opts.trusted_host.is_empty() => "127.0.0.1".to_string(),
         None if opts.auth => "0.0.0.0".to_string(),
         None => "127.0.0.1".to_string(),
     }
@@ -78,6 +84,11 @@ fn is_loopback_name(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host == "127.0.0.1" || host.starts_with("127.")
 }
 
+/// Whether a `Host` value names a loopback address, whatever its port.
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
+    is_loopback_name(&split_authority(authority).0)
+}
+
 fn is_ip_literal(host: &str) -> bool {
     host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok()
 }
@@ -86,6 +97,11 @@ fn is_ip_literal(host: &str) -> bool {
 /// names this server.
 fn host_is_ours(opts: &ServerOptions, authority: &str) -> bool {
     let (host, port) = split_authority(authority);
+    // The proxy's own name: it terminates the public port itself, so the
+    // header need not carry ours.
+    if crate::trust::is_trusted_host(opts, &host) {
+        return true;
+    }
     if port != Some(opts.port) {
         return false;
     }
@@ -125,8 +141,19 @@ pub fn check(opts: &ServerOptions, method: &Method, headers: &HeaderMap) -> Resu
     if TAURI_ORIGINS.contains(&origin.as_str()) {
         return Ok(());
     }
+    // A trusted host reached through a proxy: the page's origin is the public
+    // name, usually over https. Only when it is the very name this request was
+    // addressed to (so a page on one trusted name cannot post to another).
+    for scheme in ["https://", "http://"] {
+        if let Some(authority) = origin.strip_prefix(scheme) {
+            let (origin_host, _) = split_authority(authority);
+            if crate::trust::is_trusted_host(opts, &origin_host) && host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority)) {
+                return Ok(());
+            }
+        }
+    }
     let Some(authority) = origin.strip_prefix("http://") else {
-        // `null`, `https://...` (this server speaks plain http), anything else.
+        // `null`, `https://...` for a name that is not ours (this server speaks plain http), anything else.
         return Err("cross-origin request refused");
     };
     // Same origin as the request's own (already validated) Host. On loopback,
@@ -228,6 +255,47 @@ mod tests {
         let o = opts(8080, Some("192.168.1.20"), true);
         assert!(check(&o, &Method::GET, &headers(&[("host", "192.168.1.20:8080")])).is_ok());
         assert!(check(&o, &Method::GET, &headers(&[("host", "192.168.1.21:8080")])).is_err());
+    }
+
+    fn tailnet(port: u16) -> ServerOptions {
+        ServerOptions { port, trusted_host: vec!["box.tail1234.ts.net".to_string()], ..ServerOptions::default() }
+    }
+
+    #[test]
+    fn a_trusted_host_is_ours_with_any_port_or_none() {
+        let o = tailnet(8080);
+        for host in ["box.tail1234.ts.net", "box.tail1234.ts.net:443", "BOX.tail1234.ts.net:8443", "box.tail1234.ts.net:8080"] {
+            assert!(check(&o, &Method::GET, &headers(&[("host", host)])).is_ok(), "{host}");
+        }
+        // Only that exact name: neighbours and look-alikes are rebinding candidates.
+        for host in ["evil.tail1234.ts.net", "box.tail1234.ts.net.evil.example", "tail1234.ts.net", "box.tail9999.ts.net"] {
+            assert!(check(&o, &Method::GET, &headers(&[("host", host)])).is_err(), "{host}");
+        }
+        // Loopback keeps working exactly as before alongside it.
+        assert!(check(&o, &Method::GET, &headers(&[("host", "127.0.0.1:8080")])).is_ok());
+        assert!(check(&o, &Method::GET, &headers(&[("host", "127.0.0.1:9")])).is_err());
+    }
+
+    #[test]
+    fn a_server_with_no_trusted_host_still_refuses_that_name() {
+        let o = opts(8080, Some("127.0.0.1"), false);
+        assert!(check(&o, &Method::GET, &headers(&[("host", "box.tail1234.ts.net")])).is_err());
+    }
+
+    #[test]
+    fn an_https_origin_for_the_trusted_host_is_same_site_but_a_foreign_one_is_not() {
+        let o = tailnet(8080);
+        let post = |host: &str, origin: &str| check(&o, &Method::POST, &headers(&[("host", host), ("origin", origin)]));
+        assert!(post("box.tail1234.ts.net", "https://box.tail1234.ts.net").is_ok());
+        assert!(post("box.tail1234.ts.net", "http://box.tail1234.ts.net").is_ok());
+        assert!(post("box.tail1234.ts.net:8443", "https://box.tail1234.ts.net:8443").is_ok());
+        assert!(post("box.tail1234.ts.net", "https://evil.example").is_err());
+        assert!(post("box.tail1234.ts.net", "https://box.tail1234.ts.net.evil.example").is_err());
+        // The right name but not the one this request was addressed to.
+        assert!(post("127.0.0.1:8080", "https://box.tail1234.ts.net").is_err());
+        // https for an untrusted name stays refused with no trusted host at all.
+        let plain = opts(8080, Some("127.0.0.1"), false);
+        assert!(check(&plain, &Method::POST, &headers(&[("host", "127.0.0.1:8080"), ("origin", "https://127.0.0.1:8080")])).is_err());
     }
 
     #[test]

@@ -54,6 +54,15 @@ const COMMANDS: &[&str] = &[
     "set_menu_actions",
     "get_auto_reopen",
     "set_auto_reopen",
+    // Remote access: other devices signing in over Tailscale or the LAN
+    "get_remote_access",
+    "detect_tailscale_host",
+    "save_remote_access",
+    "remote_users_list",
+    "remote_users_add",
+    "remote_users_remove",
+    "remote_users_set_password",
+    "remote_users_set_readonly",
 ];
 
 fn main() {

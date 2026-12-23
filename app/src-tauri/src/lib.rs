@@ -23,6 +23,7 @@ mod library_import;
 mod logs;
 mod menu;
 mod page_event;
+mod remote_access;
 mod server;
 mod settings;
 
@@ -59,9 +60,16 @@ impl ServerState {
 /// previously-persisted library) and the "choose library" flow (a
 /// freshly-picked one).
 fn open_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<(), String> {
+    open_library_at(app, library_path, "/")
+}
+
+/// [`open_library`], landing on `landing` (a path on the served UI) instead of the
+/// library: restarting the server for a remote-access change returns the window to
+/// the settings page it came from.
+fn open_library_at(app: &AppHandle, library_path: std::path::PathBuf, landing: &str) -> Result<(), String> {
     // A failure from an earlier attempt must not be shown as this one's.
     *app.state::<logs::LaunchFailureState>().0.lock().unwrap() = None;
-    let result = start_library(app, library_path);
+    let result = start_library(app, library_path, landing);
     // Whatever the outcome is, the splash can ask for it: a start that
     // fails on a background thread (the automatic reopen at launch) has no
     // caller to return the error to.
@@ -77,14 +85,25 @@ fn open_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<(),
     result
 }
 
-fn start_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<(), String> {
+fn start_library(app: &AppHandle, library_path: std::path::PathBuf, landing: &str) -> Result<(), String> {
     let state = app.state::<ServerState>();
     state.kill();
     let log_dir = logs::log_dir(app);
 
     let bin = server::resolve_calibre_srv_binary(app).map_err(|e| e.to_string())?;
     let static_dir = server::resolve_web_dist(app).map_err(|e| e.to_string())?;
-    let port = server::find_free_port().map_err(|e| e.to_string())?;
+    // A random port, unless remote access is on: the address other devices use
+    // (and the `tailscale serve` command) has to stay put between launches.
+    let remote = effective_remote_access(app, &bin, &log_dir);
+    let (port, listen_on) = if remote.enabled {
+        let listen_on = remote.listen_address();
+        remote_access::port_is_free(&listen_on, remote.port)?;
+        (remote.port, listen_on)
+    } else {
+        (server::find_free_port().map_err(|e| e.to_string())?, "127.0.0.1".to_string())
+    };
+    let userdb = settings::users_db_path(app).map_err(|e| e.to_string())?;
+    let remote_flags = remote.server_flags(&userdb);
 
     let pdfium = server::resolve_pdfium(app);
     // Every library this user has opened before is served alongside the
@@ -93,7 +112,7 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<()
     let also_serve = settings::list_recent_libraries(app);
     // A log that cannot be opened must not stop the library opening.
     let log = logs::rotate_server_log(&log_dir).map_err(|e| logs::append_app_log(&log_dir, &format!("cannot open server log: {e}"))).ok();
-    let mut child = server::spawn(&bin, &library_path, &static_dir, port, pdfium.as_deref(), &also_serve, log).map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    let mut child = server::spawn(&bin, &library_path, &static_dir, port, &listen_on, &remote_flags, pdfium.as_deref(), &also_serve, log).map_err(|e| format!("could not start {}: {e}", bin.display()))?;
 
     // Opening a large library (a NAS-sized metadata.db, a change-log replay)
     // can take well over ten seconds before the server binds its port.
@@ -113,7 +132,7 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<()
     }
     *state.0.lock().unwrap() = Some((child, port));
 
-    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|e| e.to_string())?;
+    let url = Url::parse(&format!("http://127.0.0.1:{port}{landing}")).map_err(|e| e.to_string())?;
     let window = app.get_webview_window("main").ok_or("no main window")?;
     window.navigate(url).map_err(|e| e.to_string())?;
 
@@ -129,6 +148,140 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf) -> Result<()
 
     let _ = settings::save_library_path(app, &library_path);
     Ok(())
+}
+
+/// The remote-access settings to launch with: what the user chose, unless it cannot
+/// work. Remote access with nobody to log in as would make the server refuse to
+/// start, and a library that will not open is a worse outcome than remote access
+/// being off, so that case starts the library without it and says why in the log.
+fn effective_remote_access(app: &AppHandle, bin: &std::path::Path, log_dir: &std::path::Path) -> remote_access::RemoteAccess {
+    let chosen = settings::get_remote_access(app);
+    if !chosen.enabled {
+        return chosen;
+    }
+    let off = |why: &str| {
+        logs::append_app_log(log_dir, &format!("remote access is on in the settings but was not started: {why}"));
+        remote_access::RemoteAccess { enabled: false, ..chosen.clone() }
+    };
+    let Ok(valid) = chosen.validated() else { return off("the settings are not valid") };
+    let Ok(userdb) = settings::users_db_path(app) else { return off("no place for the login database") };
+    match (remote_access::UsersTool { bin: bin.to_path_buf(), userdb }).list() {
+        Ok(users) if !users.is_empty() => valid,
+        Ok(_) => off("there are no users to sign in as"),
+        Err(e) => off(&format!("the users could not be read: {e}")),
+    }
+}
+
+/// What the Remote access settings section shows.
+#[derive(serde::Serialize)]
+struct RemoteAccessStatus {
+    settings: remote_access::RemoteAccess,
+    /// The port the server is on now, if one is running.
+    running_port: Option<u16>,
+    /// The server is accepting connections.
+    listening: bool,
+    /// The running server was started with remote access on.
+    active: bool,
+    user_count: usize,
+    /// The command to run once for Tailscale mode.
+    serve_command: String,
+    /// Where other devices go.
+    url: Option<String>,
+}
+
+fn remote_users_tool(app: &AppHandle) -> Result<remote_access::UsersTool, String> {
+    Ok(remote_access::UsersTool { bin: server::resolve_calibre_srv_binary(app).map_err(|e| e.to_string())?, userdb: settings::users_db_path(app).map_err(|e| e.to_string())? })
+}
+
+fn remote_access_status(app: &AppHandle) -> RemoteAccessStatus {
+    let settings = settings::get_remote_access(app);
+    let running_port = app.state::<ServerState>().0.lock().unwrap().as_ref().map(|(_, p)| *p);
+    let listening = running_port.is_some_and(|p| std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], p)), std::time::Duration::from_millis(300)).is_ok());
+    let user_count = remote_users_tool(app).and_then(|t| t.list()).map(|u| u.len()).unwrap_or(0);
+    RemoteAccessStatus {
+        active: settings.enabled && settings.last_error.is_none() && running_port == Some(settings.port),
+        serve_command: settings.serve_command(),
+        url: settings.url(),
+        settings,
+        running_port,
+        listening,
+        user_count,
+    }
+}
+
+#[tauri::command]
+async fn get_remote_access(app: AppHandle) -> RemoteAccessStatus {
+    remote_access_status(&app)
+}
+
+/// This machine's Tailscale name, from the read-only `tailscale status --json`; `None`
+/// when the command is missing or not signed in.
+#[tauri::command]
+async fn detect_tailscale_host() -> Option<String> {
+    remote_access::detect_tailscale_host()
+}
+
+/// Saves the remote-access settings and restarts the server with them.
+///
+/// Refuses to turn it on with no user to sign in as. The restart happens in the
+/// background and ends with the window back on the settings page; if the server
+/// cannot start with remote access (the port is taken, say), it is started again
+/// without it and the reason is left in `last_error`.
+#[tauri::command]
+async fn save_remote_access(app: AppHandle, settings: remote_access::RemoteAccess) -> Result<RemoteAccessStatus, String> {
+    let valid = settings.validated()?;
+    if valid.enabled && remote_users_tool(&app)?.list()?.is_empty() {
+        return Err("Add a user first: remote devices sign in with a user name and password. Use \"Add a user\" below.".to_string());
+    }
+    settings::set_remote_access(&app, valid.clone()).map_err(|e| e.to_string())?;
+    if let Some(library) = settings::load_library_path(&app) {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            if open_library_at(&handle, library.clone(), "/settings").is_ok() || !valid.enabled {
+                return;
+            }
+            // It would not start with remote access. Do not leave the user without a library.
+            let failed = handle.state::<logs::LaunchFailureState>().0.lock().unwrap().as_ref().map(|f| f.message.clone());
+            let reason = failed.unwrap_or_else(|| "the server did not start".to_string());
+            let _ = settings::set_remote_access(&handle, remote_access::RemoteAccess { enabled: false, last_error: Some(reason), ..valid });
+            let _ = open_library_at(&handle, library, "/settings");
+        });
+    }
+    Ok(remote_access_status(&app))
+}
+
+#[tauri::command]
+async fn remote_users_list(app: AppHandle) -> Result<Vec<remote_access::RemoteUser>, String> {
+    remote_users_tool(&app)?.list()
+}
+
+#[tauri::command]
+async fn remote_users_add(app: AppHandle, name: String, password: String, readonly: bool) -> Result<Vec<remote_access::RemoteUser>, String> {
+    let tool = remote_users_tool(&app)?;
+    tool.add(name.trim(), &password, readonly)?;
+    tool.list()
+}
+
+#[tauri::command]
+async fn remote_users_remove(app: AppHandle, name: String) -> Result<Vec<remote_access::RemoteUser>, String> {
+    let tool = remote_users_tool(&app)?;
+    if settings::get_remote_access(&app).enabled && tool.list()?.len() <= 1 {
+        return Err("This is the last user. Turn remote access off before removing it.".to_string());
+    }
+    tool.remove(&name)?;
+    tool.list()
+}
+
+#[tauri::command]
+async fn remote_users_set_password(app: AppHandle, name: String, password: String) -> Result<(), String> {
+    remote_users_tool(&app)?.set_password(&name, &password)
+}
+
+#[tauri::command]
+async fn remote_users_set_readonly(app: AppHandle, name: String, readonly: bool) -> Result<Vec<remote_access::RemoteUser>, String> {
+    let tool = remote_users_tool(&app)?;
+    tool.set_readonly(&name, readonly)?;
+    tool.list()
 }
 
 /// `GET` (read-only) side of the library-selection flow: what the
@@ -1038,7 +1191,7 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(ServerState::default())
         .manage(logs::LaunchFailureState::default())
-        .invoke_handler(tauri::generate_handler![ping, get_launch_failure, open_log_folder, get_persisted_library, choose_library, create_library, choose_import_folder, list_recent_libraries, open_recent_library, get_auto_reopen, set_auto_reopen, import_library_archive, set_menu_actions, open_book_format, unpack_book, repack_book, open_external_url, reveal_library_folder, reveal_book_folder, reveal_book_file, get_auto_add_folder, choose_auto_add_folder, pick_folder])
+        .invoke_handler(tauri::generate_handler![ping, get_launch_failure, open_log_folder, get_persisted_library, choose_library, create_library, choose_import_folder, list_recent_libraries, open_recent_library, get_auto_reopen, set_auto_reopen, import_library_archive, set_menu_actions, open_book_format, unpack_book, repack_book, open_external_url, reveal_library_folder, reveal_book_folder, reveal_book_file, get_auto_add_folder, choose_auto_add_folder, pick_folder, get_remote_access, detect_tailscale_host, save_remote_access, remote_users_list, remote_users_add, remote_users_remove, remote_users_set_password, remote_users_set_readonly])
         .on_menu_event(|app, event| menu::forward(app, &event))
         // Dropping files onto the window adds them, the same way the
         // folder picker does. This has to be handled natively: Tauri's

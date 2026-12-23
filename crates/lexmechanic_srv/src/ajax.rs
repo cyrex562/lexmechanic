@@ -842,7 +842,7 @@ pub async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>)
 
 /// `GET /ajax/library-info`. Port of `library_info`, single-library
 /// only.
-pub async fn library_info(State(state): State<AppState>) -> Json<Value> {
+pub async fn library_info(State(state): State<AppState>, user: Option<Extension<AuthenticatedUser>>) -> Json<Value> {
     let path = state.cache.backend.library_path.clone();
     // The folder's own name, which is what a user calls a library --
     // upstream does the same, and an absolute path is too long to be a
@@ -886,6 +886,13 @@ pub async fn library_info(State(state): State<AppState>) -> Json<Value> {
         "storage": state.cache.backend.storage_status(),
         // Whether the change log has missed changes (see `change_log_status`).
         "change_log": crate::change_log_status::status_json(&state.cache),
+        // Who is signed in, for the user menu: `null` when login is off (the
+        // desktop app) or the request is the machine's own owner, who has no
+        // account. Never anything secret.
+        "user": match (&user, &state.auth) {
+            (Some(Extension(AuthenticatedUser(name))), Some(gate)) => serde_json::json!({ "name": name, "readonly": gate.users.is_readonly(name) }),
+            _ => Value::Null,
+        },
     }))
 }
 

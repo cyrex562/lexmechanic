@@ -7,30 +7,36 @@
 //! one file; every other SQLite access anywhere in this workspace goes
 //! through `rusqlite`, so this port does too. Same schema, same SQL.
 //!
-//! # Plaintext password storage -- intentional, matches upstream
+//! # Passwords are stored as argon2id hashes
 //!
-//! Passwords are stored as plaintext in the `users` table, matching
-//! upstream exactly. This looks alarming out of context, but it's a
-//! deliberate, disclosed upstream design decision (see the comment this
-//! port carries over onto [`UserManager::new`]'s schema-creation code):
-//! HTTP Digest authentication (calibre's preferred default auth mode --
-//! see `opts.py`'s `auth_mode`) requires the server to reconstruct the
-//! client's response hash, which needs either the plaintext password or
-//! an unsalted hash of it (equally brute-forceable, so no real security
-//! win). calibre's own threat model here is a private/LAN server, with
-//! "run it behind an HTTPS reverse proxy" as the documented mitigation
-//! for anyone who cares about network sniffing. This port preserves
-//! that tradeoff rather than silently changing the security properties
-//! of a upstream-compatible schema, and preserves upstream's own code
-//! comment explaining why.
+//! Upstream keeps the plaintext, because HTTP Digest authentication needs the
+//! server to rebuild the client's response hash from it. This port implements
+//! Basic authentication and its own login sessions, never Digest, so that
+//! reason does not apply here and the plaintext would be pure liability: the
+//! database sits next to the library, which is often on a NAS share.
+//!
+//! The `pw` column holds an argon2id PHC string (default parameters, a random
+//! salt per password). A database written by an older build, or by calibre
+//! itself, has plaintext in that column; [`UserManager::new`] hashes those rows
+//! in place, once, in a transaction. There is deliberately no accessor that
+//! returns a password -- [`UserManager::verify`] is the only way to use one.
+//!
+//! # Login sessions
+//!
+//! The `sessions` table (created alongside `users`, so a database from
+//! upstream gains it on first open) holds the SHA-256 of each browser login
+//! token, never the token. See [`UserManager::create_session`].
 //!
 //! # Not yet ported
 //!
 //! `restriction`/`misc_data` (per-user library-access restrictions and
 //! the `allow_change_password_via_http` flag) are kept as schema
 //! columns (for forward/backward compatibility with upstream's own
-//! `userdb` files) but not exposed through any accessor yet -- nothing
-//! in this server enforces per-library restrictions yet. `session_data`
+//! `userdb` files) but not exposed through any accessor yet. **Library
+//! restrictions are not enforced**: they are search expressions that would
+//! have to narrow every one of the ~150 routes that reads books, and this
+//! server's per-library routes do not share a place to do that. Read-only
+//! users ARE enforced (`route_access`). `session_data`
 //! (issue #500, part of the #432 browser-UI epic) IS now real --
 //! [`UserManager::get_session_data`]/[`UserManager::set_session_data`],
 //! backing `lexmechanic_srv::ajax`'s `GET`/`POST /ajax/session-data`. `user_data`
@@ -39,9 +45,58 @@
 //! `manage_users_cli.py`-equivalent tooling would need for now.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use base64::Engine;
+use rand_core::{OsRng, RngCore};
+use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+
+/// A login session that has not been used for this long is gone.
+pub const SESSION_IDLE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// `last_seen` is written at most this often, so a page that fires twenty
+/// requests does not turn into twenty database writes.
+const SESSION_TOUCH_SECS: i64 = 60;
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Hashes `password` as an argon2id PHC string with the crate's default
+/// parameters and a fresh random salt.
+fn hash_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| format!("could not hash the password: {e}"))
+}
+
+/// A valid hash of a password nobody knows. [`UserManager::verify`] checks
+/// against it for a name that does not exist, so that "no such user" costs
+/// the same argon2 run as "wrong password" and the response time does not tell
+/// a stranger which names are real.
+fn dummy_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        let mut junk = [0u8; 24];
+        OsRng.fill_bytes(&mut junk);
+        hash_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(junk)).expect("hashing a constant cannot fail")
+    })
+}
+
+/// SHA-256 of a session token, hex. Only this is stored.
+fn token_digest(token: &str) -> String {
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One row of the user list: never includes the password or its hash.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UserInfo {
+    pub name: String,
+    pub readonly: bool,
+}
 
 /// Port of `validate_username`.
 pub fn validate_username(username: &str) -> Option<String> {
@@ -82,8 +137,6 @@ impl UserManager {
         let conn = Connection::open(path)?;
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if user_version == 0 {
-            // We have to store the unhashed password, since the digest
-            // auth scheme requires it -- see this module's doc.
             conn.execute_batch(
                 r#"
                 CREATE TABLE users (
@@ -101,7 +154,45 @@ impl UserManager {
                 "#,
             )?;
         }
-        Ok(UserManager { conn: Mutex::new(conn) })
+        // Not behind `user_version`: that number belongs to upstream's own
+        // schema, and a database that calibre created gets this table too.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);
+            "#,
+        )?;
+        let mgr = UserManager { conn: Mutex::new(conn) };
+        mgr.hash_plaintext_passwords()?;
+        Ok(mgr)
+    }
+
+    /// Hashes every `pw` that is not already an argon2 PHC string, in one
+    /// transaction: either every row is migrated or none is, so a crash cannot
+    /// leave a database that is half plaintext and looks finished.
+    fn hash_plaintext_passwords(&self) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let plain: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare("SELECT id, pw FROM users WHERE pw NOT LIKE '$argon2%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            rows
+        };
+        if plain.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        for (id, pw) in plain {
+            let hashed = hash_password(&pw).map_err(anyhow::Error::msg)?;
+            tx.execute("UPDATE users SET pw=?1 WHERE id=?2", rusqlite::params![hashed, id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Convenience constructor matching upstream's own default path
@@ -112,16 +203,30 @@ impl UserManager {
         Self::new(&config_dir.join("server-users.sqlite"))
     }
 
-    /// Port of `get`: the password for `username`, or `None` if the
-    /// user doesn't exist.
-    pub fn get(&self, username: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT pw FROM users WHERE name=?1", [username], |row| row.get(0)).ok()
+    /// Whether `password` is `username`'s password.
+    ///
+    /// Replaces upstream's `get`, which handed the stored password back for the
+    /// caller to compare. There is nothing to hand back now, and a comparison
+    /// done outside this module would not be constant-time.
+    ///
+    /// An unknown name is checked against [`dummy_hash`], so the work done does
+    /// not depend on whether the user exists.
+    pub fn verify(&self, username: &str, password: &str) -> bool {
+        let stored: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT pw FROM users WHERE name=?1", [username], |row| row.get(0)).ok()
+        };
+        let known = stored.is_some();
+        let hash = stored.unwrap_or_else(|| dummy_hash().to_string());
+        let Ok(parsed) = PasswordHash::new(&hash) else { return false };
+        let ok = Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok();
+        ok && known
     }
 
     /// Port of `has_user`.
     pub fn has_user(&self, username: &str) -> bool {
-        self.get(username).is_some()
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 1 FROM users WHERE name=?1", [username], |_| Ok(())).optional().ok().flatten().is_some()
     }
 
     /// Port of `get_session_data`: the user's stored client-prefs
@@ -163,10 +268,11 @@ impl UserManager {
         if let Some(msg) = self.validate_username_for_add(username).or_else(|| validate_password(pw)) {
             return Err(msg);
         }
+        let hashed = hash_password(pw)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO users (name, pw, restriction, readonly, misc_data) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![username, pw, "{}", if readonly { "y" } else { "n" }, r#"{"allow_change_password_via_http": true}"#],
+            rusqlite::params![username, hashed, "{}", if readonly { "y" } else { "n" }, r#"{"allow_change_password_via_http": true}"#],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -175,7 +281,18 @@ impl UserManager {
     /// Port of `remove_user`: `true` if a user was actually removed.
     pub fn remove_user(&self, username: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM users WHERE name=?1", [username]).map(|n| n > 0).unwrap_or(false)
+        let removed = conn.execute("DELETE FROM users WHERE name=?1", [username]).map(|n| n > 0).unwrap_or(false);
+        // A removed user must not stay signed in on a phone somewhere.
+        let _ = conn.execute("DELETE FROM sessions WHERE user=?1", [username]);
+        removed
+    }
+
+    /// Every user, with the read-only flag, in name order. Never the passwords.
+    pub fn list_users(&self) -> Vec<UserInfo> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT name, readonly FROM users ORDER BY name COLLATE NOCASE").unwrap();
+        let rows = stmt.query_map([], |row| Ok(UserInfo { name: row.get(0)?, readonly: row.get::<_, String>(1)? == "y" })).unwrap();
+        rows.filter_map(Result::ok).collect()
     }
 
     /// Port of the `all_user_names` property.
@@ -205,12 +322,77 @@ impl UserManager {
         if let Some(msg) = validate_password(pw) {
             return Err(msg);
         }
+        let hashed = hash_password(pw)?;
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute("UPDATE users SET pw=?1 WHERE name=?2", rusqlite::params![pw, username]).map_err(|e| e.to_string())?;
+        let n = conn.execute("UPDATE users SET pw=?1 WHERE name=?2", rusqlite::params![hashed, username]).map_err(|e| e.to_string())?;
         if n == 0 {
             return Err(format!("No such user: {username}"));
         }
+        // Whoever held the old password -- or a stolen cookie -- is signed out.
+        let _ = conn.execute("DELETE FROM sessions WHERE user=?1", [username]);
         Ok(())
+    }
+
+    /// Starts a login session for `username` and returns its token: 256 random
+    /// bits, base64url. Only the token's SHA-256 is stored, so a copy of the
+    /// database cannot be turned into a logged-in browser.
+    pub fn create_session(&self, username: &str, user_agent: &str) -> anyhow::Result<String> {
+        self.create_session_at(username, user_agent, unix_now())
+    }
+
+    pub(crate) fn create_session_at(&self, username: &str, user_agent: &str, now: i64) -> anyhow::Result<String> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        // A User-Agent is attacker-controlled text that ends up in a table an
+        // owner may list; cap it.
+        let ua: String = user_agent.chars().take(200).collect();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user, created, last_seen, user_agent) VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![token_digest(&token), username, now, ua],
+        )?;
+        // Sessions nobody has used for the idle limit are dead weight.
+        let _ = conn.execute("DELETE FROM sessions WHERE last_seen < ?1", [now - SESSION_IDLE_SECS]);
+        Ok(token)
+    }
+
+    /// The user a session token belongs to, or `None` for an unknown, expired
+    /// or orphaned token. A hit refreshes `last_seen` (at most once a minute).
+    pub fn session_user(&self, token: &str) -> Option<String> {
+        self.session_user_at(token, unix_now())
+    }
+
+    pub(crate) fn session_user_at(&self, token: &str, now: i64) -> Option<String> {
+        let digest = token_digest(token);
+        let conn = self.conn.lock().unwrap();
+        let (user, last_seen): (String, i64) =
+            conn.query_row("SELECT user, last_seen FROM sessions WHERE token_hash=?1", [&digest], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()?;
+        if now - last_seen > SESSION_IDLE_SECS {
+            let _ = conn.execute("DELETE FROM sessions WHERE token_hash=?1", [&digest]);
+            return None;
+        }
+        let exists = conn.query_row("SELECT 1 FROM users WHERE name=?1", [&user], |_| Ok(())).optional().ok().flatten().is_some();
+        if !exists {
+            let _ = conn.execute("DELETE FROM sessions WHERE token_hash=?1", [&digest]);
+            return None;
+        }
+        if now - last_seen >= SESSION_TOUCH_SECS {
+            let _ = conn.execute("UPDATE sessions SET last_seen=?1 WHERE token_hash=?2", rusqlite::params![now, digest]);
+        }
+        Some(user)
+    }
+
+    /// Ends one session (sign out).
+    pub fn delete_session(&self, token: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM sessions WHERE token_hash=?1", [token_digest(token)]);
+    }
+
+    /// How many sessions `username` has open.
+    pub fn session_count(&self, username: &str) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM sessions WHERE user=?1", [username], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
     }
 }
 
@@ -237,7 +419,7 @@ mod tests {
         assert!(!mgr.has_user("alice"));
         mgr.add_user("alice", "hunter2", false).unwrap();
         assert!(mgr.has_user("alice"));
-        assert_eq!(mgr.get("alice"), Some("hunter2".to_string()));
+        assert!(mgr.verify("alice", "hunter2"));
         assert_eq!(mgr.all_user_names(), vec!["alice".to_string()]);
         assert!(mgr.remove_user("alice"));
         assert!(!mgr.has_user("alice"));
@@ -314,7 +496,8 @@ mod tests {
         let (_dir, mgr) = test_manager();
         mgr.add_user("alice", "hunter2", false).unwrap();
         mgr.change_password("alice", "new-password").unwrap();
-        assert_eq!(mgr.get("alice"), Some("new-password".to_string()));
+        assert!(mgr.verify("alice", "new-password"));
+        assert!(!mgr.verify("alice", "hunter2"));
     }
 
     #[test]
@@ -332,6 +515,149 @@ mod tests {
             mgr.add_user("alice", "hunter2", false).unwrap();
         }
         let mgr2 = UserManager::new(&path).unwrap();
-        assert_eq!(mgr2.get("alice"), Some("hunter2".to_string()));
+        assert!(mgr2.verify("alice", "hunter2"));
+    }
+
+    fn stored_pw(path: &Path, name: &str) -> String {
+        Connection::open(path).unwrap().query_row("SELECT pw FROM users WHERE name=?1", [name], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn passwords_are_stored_as_argon2id_phc_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.sqlite");
+        let mgr = UserManager::new(&path).unwrap();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        let stored = stored_pw(&path, "alice");
+        assert!(stored.starts_with("$argon2id$"), "{stored}");
+        assert!(!stored.contains("hunter2"));
+        // Two users with the same password do not share a hash: the salt is per password.
+        mgr.add_user("bob", "hunter2", false).unwrap();
+        assert_ne!(stored, stored_pw(&path, "bob"));
+    }
+
+    #[test]
+    fn plaintext_rows_are_migrated_once_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.sqlite");
+        {
+            // The shape upstream (or an older build of this one) leaves behind.
+            let mgr = UserManager::new(&path).unwrap();
+            mgr.add_user("alice", "placeholder", false).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("UPDATE users SET pw='hunter2' WHERE name='alice'", []).unwrap();
+            conn.execute("INSERT INTO users (name, pw) VALUES ('bob', 'swordfish')", []).unwrap();
+        }
+        assert_eq!(stored_pw(&path, "alice"), "hunter2");
+        let mgr = UserManager::new(&path).unwrap();
+        let alice = stored_pw(&path, "alice");
+        let bob = stored_pw(&path, "bob");
+        assert!(alice.starts_with("$argon2id$") && bob.starts_with("$argon2id$"));
+        assert!(mgr.verify("alice", "hunter2"));
+        assert!(mgr.verify("bob", "swordfish"));
+        assert!(!mgr.verify("bob", "hunter2"));
+        // Opening again leaves the (already hashed) rows alone rather than hashing the hashes.
+        drop(mgr);
+        let mgr = UserManager::new(&path).unwrap();
+        assert_eq!(stored_pw(&path, "alice"), alice);
+        assert!(mgr.verify("alice", "hunter2"));
+    }
+
+    #[test]
+    fn verify_accepts_the_right_password_only() {
+        let (_dir, mgr) = test_manager();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        assert!(mgr.verify("alice", "hunter2"));
+        assert!(!mgr.verify("alice", "hunter3"));
+        assert!(!mgr.verify("alice", ""));
+        assert!(!mgr.verify("Alice", "hunter2"));
+    }
+
+    #[test]
+    fn an_unknown_user_still_costs_an_argon2_run() {
+        let (_dir, mgr) = test_manager();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        // Warm the lazily built dummy hash so it is not part of the measurement.
+        let _ = mgr.verify("nobody", "x");
+        let time = |user: &str| {
+            let started = std::time::Instant::now();
+            assert!(!mgr.verify(user, "wrong-password"));
+            started.elapsed()
+        };
+        let known = time("alice");
+        let unknown = time("nobody");
+        // Without the dummy run an unknown name returns in microseconds; with it,
+        // the two are the same order of magnitude.
+        assert!(unknown * 4 > known, "unknown user answered in {unknown:?} against {known:?} for a known one");
+        // And the dummy is a real argon2 hash, which is what makes that so.
+        assert!(dummy_hash().starts_with("$argon2id$"));
+    }
+
+    #[test]
+    fn a_session_token_is_stored_only_as_a_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.sqlite");
+        let mgr = UserManager::new(&path).unwrap();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        let token = mgr.create_session("alice", "test-agent").unwrap();
+        assert_eq!(token.len(), 43, "256 bits of base64url");
+        let stored: String = Connection::open(&path).unwrap().query_row("SELECT token_hash FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_ne!(stored, token);
+        assert_eq!(stored, token_digest(&token));
+        assert_eq!(mgr.session_user(&token).as_deref(), Some("alice"));
+        assert_eq!(mgr.session_user("not-a-token"), None);
+    }
+
+    #[test]
+    fn an_idle_session_expires_after_thirty_days() {
+        let (_dir, mgr) = test_manager();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        let t0 = 1_700_000_000;
+        let token = mgr.create_session_at("alice", "ua", t0).unwrap();
+        assert_eq!(mgr.session_user_at(&token, t0 + SESSION_IDLE_SECS - 10).as_deref(), Some("alice"));
+        // Use pushed last_seen forward; idle is measured from the last use.
+        assert_eq!(mgr.session_user_at(&token, t0 + SESSION_IDLE_SECS + 5).as_deref(), Some("alice"));
+        let stale = mgr.create_session_at("alice", "ua", t0).unwrap();
+        assert_eq!(mgr.session_user_at(&stale, t0 + SESSION_IDLE_SECS + 1), None);
+        // Gone for good, not just refused once.
+        assert_eq!(mgr.session_user_at(&stale, t0 + 5), None);
+    }
+
+    #[test]
+    fn last_seen_is_refreshed_at_most_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.sqlite");
+        let mgr = UserManager::new(&path).unwrap();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        let t0 = 1_700_000_000;
+        let token = mgr.create_session_at("alice", "ua", t0).unwrap();
+        let last_seen = || -> i64 { Connection::open(&path).unwrap().query_row("SELECT last_seen FROM sessions", [], |r| r.get(0)).unwrap() };
+        mgr.session_user_at(&token, t0 + 30);
+        assert_eq!(last_seen(), t0);
+        mgr.session_user_at(&token, t0 + 61);
+        assert_eq!(last_seen(), t0 + 61);
+    }
+
+    #[test]
+    fn changing_a_password_or_removing_a_user_ends_their_sessions() {
+        let (_dir, mgr) = test_manager();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        mgr.add_user("bob", "swordfish", false).unwrap();
+        let a = mgr.create_session("alice", "ua").unwrap();
+        let b = mgr.create_session("bob", "ua").unwrap();
+        mgr.change_password("alice", "new-password").unwrap();
+        assert_eq!(mgr.session_user(&a), None);
+        assert_eq!(mgr.session_user(&b).as_deref(), Some("bob"), "another user is untouched");
+        assert!(mgr.remove_user("bob"));
+        assert_eq!(mgr.session_user(&b), None);
+        assert_eq!(mgr.session_count("bob"), 0);
+    }
+
+    #[test]
+    fn list_users_reports_the_flag_and_nothing_secret() {
+        let (_dir, mgr) = test_manager();
+        mgr.add_user("bob", "swordfish", true).unwrap();
+        mgr.add_user("alice", "hunter2", false).unwrap();
+        assert_eq!(mgr.list_users(), vec![UserInfo { name: "alice".into(), readonly: false }, UserInfo { name: "bob".into(), readonly: true }]);
     }
 }

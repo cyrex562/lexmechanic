@@ -1,0 +1,233 @@
+//! Who is asking, and whether they have to log in: the trusted-host and
+//! trusted-proxy rules behind remote access (T37).
+//!
+//! The deployment this is built for is `tailscale serve`: the server listens on
+//! `127.0.0.1` only, and Tailscale's own daemon terminates TLS and forwards each
+//! remote request to it **from loopback**, with `Host: box.tailnet.ts.net` and
+//! `X-Forwarded-For`/`X-Forwarded-Proto` set. So "the TCP peer is loopback"
+//! says nothing about whether a human at the keyboard sent the request; the
+//! only thing that does is *which name it was addressed to*.
+//!
+//! # The rule
+//!
+//! A request is **local owner** traffic -- allowed without a login when
+//! `--local-owner` is set, which only the desktop app does -- only if all of:
+//!
+//! 1. its TCP peer is a loopback address;
+//! 2. its `Host` names a loopback address (`127.0.0.1`, `[::1]`, `localhost`);
+//! 3. it carries no forwarding header (`X-Forwarded-*`, `Forwarded`,
+//!    `X-Real-IP`): a reverse proxy that forgot to rewrite `Host` still gives
+//!    itself away.
+//!
+//! Anything else -- a trusted `Host`, a forwarded request, a peer on the LAN, a
+//! request with no `Host` at all -- must authenticate, however it got here.
+//! `X-Forwarded-*` are *believed* (for the ban key, the `Secure` cookie, logs)
+//! only when the peer is a trusted proxy, so a LAN client cannot pick the IP
+//! it is banned under.
+
+use std::net::IpAddr;
+
+use axum::http::{header, HeaderMap};
+
+use crate::guard::{effective_listen_on, is_loopback_listen};
+use crate::opts::ServerOptions;
+
+/// Ban for this long, and after this many failures, when remote access is on and
+/// `--ban-for` was not given.
+pub const DEFAULT_REMOTE_BAN_MINUTES: i64 = 10;
+
+pub use lexmechanic_utils::remote_host::normalize_trusted_host;
+
+/// The trusted hosts, canonical. An entry that does not normalize is dropped
+/// here; startup refuses such an entry before the server is built.
+pub fn trusted_hosts(opts: &ServerOptions) -> Vec<String> {
+    opts.trusted_host.iter().filter_map(|h| normalize_trusted_host(h).ok()).collect()
+}
+
+/// Whether `host` (no port) is one of the trusted hosts.
+pub fn is_trusted_host(opts: &ServerOptions, host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    opts.trusted_host.iter().filter_map(|h| normalize_trusted_host(h).ok()).any(|t| t == host)
+}
+
+/// The proxies whose forwarded headers are believed: `--trusted-proxy`, or
+/// loopback when any trusted host is set and none is named.
+pub fn trusted_proxies(opts: &ServerOptions) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = opts.trusted_proxy.iter().filter_map(|p| p.trim().trim_start_matches('[').trim_end_matches(']').parse().ok()).collect();
+    if out.is_empty() && !opts.trusted_host.is_empty() {
+        out = vec![IpAddr::from([127, 0, 0, 1]), IpAddr::from(std::net::Ipv6Addr::LOCALHOST)];
+    }
+    out
+}
+
+/// The server is reachable by someone other than a program on this machine: it
+/// is published under a trusted host, or listens beyond loopback.
+pub fn remote_access(opts: &ServerOptions) -> bool {
+    !opts.trusted_host.is_empty() || !is_loopback_listen(&effective_listen_on(opts))
+}
+
+/// Whether the server must ask for a login: `--auth`, or remote access.
+pub fn auth_required(opts: &ServerOptions) -> bool {
+    opts.auth || remote_access(opts)
+}
+
+/// `(minutes, failures)` for the ban list. An explicit `--ban-for` wins (0 turns
+/// banning off); otherwise banning is on for remote access and off for a server
+/// only this machine can reach.
+pub fn ban_policy(opts: &ServerOptions) -> (i64, i64) {
+    let minutes = match opts.ban_for {
+        Some(m) => m,
+        None if remote_access(opts) => DEFAULT_REMOTE_BAN_MINUTES,
+        None => 0,
+    };
+    (minutes, opts.ban_after)
+}
+
+/// The facts about a request's origin that are safe to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client {
+    /// The address the client is believed to have: the last `X-Forwarded-For`
+    /// hop when the peer is a trusted proxy, else the TCP peer.
+    pub ip: IpAddr,
+    /// Whether the client reached the proxy over HTTPS (believed only from a trusted proxy).
+    pub https: bool,
+    /// The TCP peer was a trusted proxy.
+    pub via_trusted_proxy: bool,
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// See [`Client`]. `peer` is the TCP peer address.
+pub fn client_info(opts: &ServerOptions, peer: IpAddr, headers: &HeaderMap) -> Client {
+    let peer = canonical_ip(peer);
+    if !trusted_proxies(opts).contains(&peer) {
+        return Client { ip: peer, https: false, via_trusted_proxy: false };
+    }
+    // The *last* hop is the one our own proxy appended; earlier entries are
+    // whatever the client claimed.
+    let ip = header_str(headers, "x-forwarded-for")
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|hop| hop.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok())
+        .map(canonical_ip)
+        .unwrap_or(peer);
+    let https = header_str(headers, "x-forwarded-proto").and_then(|v| v.rsplit(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+    Client { ip, https, via_trusted_proxy: true }
+}
+
+/// An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, which a dual-stack listener
+/// reports) as the IPv4 address it stands for.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// A header only a proxy adds.
+fn has_forwarding_header(headers: &HeaderMap) -> bool {
+    ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
+}
+
+/// The three-part rule in this module's doc. Only meaningful with
+/// `--local-owner`; the caller checks that.
+pub fn is_local_owner(peer: IpAddr, headers: &HeaderMap) -> bool {
+    if !canonical_ip(peer).is_loopback() || has_forwarding_header(headers) {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    crate::guard::is_loopback_authority(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts_with(hosts: &[&str], proxies: &[&str]) -> ServerOptions {
+        ServerOptions { trusted_host: hosts.iter().map(|s| s.to_string()).collect(), trusted_proxy: proxies.iter().map(|s| s.to_string()).collect(), ..ServerOptions::default() }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(header::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        h
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn loopback_is_the_default_proxy_only_with_a_trusted_host() {
+        assert!(trusted_proxies(&opts_with(&[], &[])).is_empty());
+        assert!(trusted_proxies(&opts_with(&["box.ts.net"], &[])).contains(&ip("127.0.0.1")));
+        assert_eq!(trusted_proxies(&opts_with(&["box.ts.net"], &["10.0.0.5"])), vec![ip("10.0.0.5")]);
+    }
+
+    #[test]
+    fn forwarded_headers_are_believed_only_from_a_trusted_proxy() {
+        let o = opts_with(&["box.ts.net"], &[]);
+        let h = headers(&[("x-forwarded-for", "1.1.1.1, 100.64.0.7"), ("x-forwarded-proto", "https")]);
+        let c = client_info(&o, ip("127.0.0.1"), &h);
+        assert_eq!(c, Client { ip: ip("100.64.0.7"), https: true, via_trusted_proxy: true });
+        // The same headers from a LAN peer are a client lying about itself.
+        let c = client_info(&o, ip("192.168.1.9"), &h);
+        assert_eq!(c, Client { ip: ip("192.168.1.9"), https: false, via_trusted_proxy: false });
+        // No trusted host, no trusted proxy: loopback is just a peer.
+        let c = client_info(&opts_with(&[], &[]), ip("127.0.0.1"), &h);
+        assert_eq!(c.ip, ip("127.0.0.1"));
+        assert!(!c.https);
+    }
+
+    #[test]
+    fn a_garbled_forwarded_for_falls_back_to_the_peer() {
+        let o = opts_with(&["box.ts.net"], &[]);
+        let c = client_info(&o, ip("127.0.0.1"), &headers(&[("x-forwarded-for", "not-an-ip")]));
+        assert_eq!(c.ip, ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn local_owner_needs_a_loopback_peer_a_loopback_host_and_no_proxy_headers() {
+        let local = headers(&[("host", "127.0.0.1:8080")]);
+        assert!(is_local_owner(ip("127.0.0.1"), &local));
+        assert!(is_local_owner(ip("::1"), &headers(&[("host", "localhost:8080")])));
+        assert!(is_local_owner(ip("::ffff:127.0.0.1"), &local));
+        // A remote name, even from loopback (this is tailscale serve).
+        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "box.tailnet.ts.net")])));
+        // A proxy that did not rewrite Host still sets forwarding headers.
+        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "127.0.0.1:8080"), ("x-forwarded-for", "100.64.0.7")])));
+        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "127.0.0.1:8080"), ("forwarded", "for=1.2.3.4")])));
+        // Someone on the LAN who names loopback in Host is still on the LAN.
+        assert!(!is_local_owner(ip("192.168.1.9"), &local));
+        // No Host at all is not "the desktop window".
+        assert!(!is_local_owner(ip("127.0.0.1"), &HeaderMap::new()));
+    }
+
+    #[test]
+    fn auth_and_bans_follow_how_reachable_the_server_is() {
+        let plain = ServerOptions::default();
+        assert!(!auth_required(&plain));
+        assert_eq!(ban_policy(&plain), (0, 5));
+        // Trusted host: login, bans on, and the default listen address stays loopback.
+        let tail = opts_with(&["box.ts.net"], &[]);
+        assert!(auth_required(&tail));
+        assert_eq!(ban_policy(&tail), (10, 5));
+        assert_eq!(effective_listen_on(&tail), "127.0.0.1");
+        // Listening beyond loopback.
+        let lan = ServerOptions { listen_on: Some("0.0.0.0".into()), ..ServerOptions::default() };
+        assert!(auth_required(&lan));
+        assert_eq!(ban_policy(&lan).0, 10);
+        // --auth on loopback is login without remote access: bans stay at their default (off).
+        let auth_only = ServerOptions { auth: true, listen_on: Some("127.0.0.1".into()), ..ServerOptions::default() };
+        assert!(auth_required(&auth_only));
+        assert_eq!(ban_policy(&auth_only).0, 0);
+        // An explicit --ban-for 0 turns it off even for remote access.
+        let off = ServerOptions { ban_for: Some(0), ..tail };
+        assert_eq!(ban_policy(&off).0, 0);
+    }
+}

@@ -95,10 +95,12 @@ pub struct ServerOptions {
     /// Password based authentication to access the server
     #[arg(long, default_value_t = false)]
     pub auth: bool,
-    /// Allow un-authenticated local connections to make changes
+    /// Allow un-authenticated local connections to make changes.
+    /// Accepted for compatibility with calibre's options; **not enforced** (see `--local-owner`)
     #[arg(long, default_value_t = false)]
     pub local_write: bool,
-    /// Allow un-authenticated connections from specific IP addresses to make changes
+    /// Allow un-authenticated connections from specific IP addresses to make changes.
+    /// Accepted for compatibility with calibre's options; **not enforced**
     #[arg(long)]
     pub trusted_ips: Option<String>,
     /// Path to user database
@@ -107,12 +109,34 @@ pub struct ServerOptions {
     /// HTTP authentication mode: "auto", "basic", or "digest"
     #[arg(long, default_value = "auto")]
     pub auth_mode: String,
-    /// Temporarily ban an IP after repeated login failures, for this many minutes (0 = no banning)
-    #[arg(long, default_value_t = 0)]
-    pub ban_for: i64,
+    /// Temporarily ban an IP after repeated login failures, for this many minutes (0 = no banning).
+    /// Unset: off for a plain local server, 10 minutes once the server is reachable
+    /// from elsewhere (a trusted host, or a listen address beyond loopback)
+    #[arg(long)]
+    pub ban_for: Option<i64>,
     /// Number of login failures after which an IP address is banned
     #[arg(long, default_value_t = 5)]
     pub ban_after: i64,
+    /// A public name this server is reached by through a proxy, for example the
+    /// `box.tailnet.ts.net` that `tailscale serve` publishes. Accepted as `Host`
+    /// with any port or none, and turns login on for requests that carry it.
+    /// Repeatable
+    #[arg(long = "trusted-host")]
+    #[serde(default)]
+    pub trusted_host: Vec<String>,
+    /// IP address of a reverse proxy whose `X-Forwarded-For`/`X-Forwarded-Proto` are
+    /// believed. Repeatable. Default: loopback, when any --trusted-host is given
+    /// (`tailscale serve` connects from 127.0.0.1)
+    #[arg(long = "trusted-proxy")]
+    #[serde(default)]
+    pub trusted_proxy: Vec<String>,
+    /// Let requests that come from this machine and name a loopback address
+    /// (`127.0.0.1`, `localhost`) skip the login, even when remote access is on.
+    /// The desktop app sets this: its window is the machine's owner. Requests
+    /// through a trusted host or a proxy never qualify. Off for a headless server
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub local_owner: bool,
     /// Comma separated list of user-defined metadata fields to hide from OPDS/mobile views
     #[arg(long)]
     pub ignored_fields: Option<String>,

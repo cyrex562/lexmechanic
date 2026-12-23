@@ -34,6 +34,14 @@
     "allow-open-external-url",
     "allow-set-menu-actions",
     "allow-get-auto-reopen",
-    "allow-set-auto-reopen"
+    "allow-set-auto-reopen",
+    "allow-get-remote-access",
+    "allow-detect-tailscale-host",
+    "allow-save-remote-access",
+    "allow-remote-users-list",
+    "allow-remote-users-add",
+    "allow-remote-users-remove",
+    "allow-remote-users-set-password",
+    "allow-remote-users-set-readonly"
   ]
 }

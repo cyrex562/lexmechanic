@@ -30,8 +30,10 @@ pub struct ChangePasswordRequest {
 /// `lib.rs::router`) -- upstream's own `if user is None: raise
 /// HTTPForbidden(...)` anonymous-user check is therefore unreachable
 /// here rather than re-implemented: with no valid `Authorization`
-/// header, `require_auth` itself already rejects the request with
-/// `401` before this handler ever runs.
+/// credentials, `require_auth` itself already rejects the request with
+/// `401` before this handler ever runs. Changing the password signs
+/// every session of this user out, this browser's included: the next
+/// request goes back to the login page.
 pub async fn change_pw(
     State(state): State<AppState>,
     Extension(AuthenticatedUser(username)): Extension<AuthenticatedUser>,
@@ -40,7 +42,7 @@ pub async fn change_pw(
     let Some(gate) = &state.auth else {
         return Err(ServerError::Forbidden("Authentication is not enabled on this server".to_string()));
     };
-    if gate.users.get(&username).as_deref() != Some(body.oldpw.as_str()) {
+    if !gate.users.verify(&username, &body.oldpw) {
         return Err(ServerError::BadRequest("Existing password is incorrect".to_string()));
     }
     if let Some(err) = validate_password(&body.newpw) {
@@ -89,7 +91,8 @@ mod tests {
             .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(state.auth.as_ref().unwrap().users.get("alice"), Some("new-password".to_string()));
+        assert!(state.auth.as_ref().unwrap().users.verify("alice", "new-password"));
+        assert!(!state.auth.as_ref().unwrap().users.verify("alice", "hunter2"));
     }
 
     #[tokio::test]

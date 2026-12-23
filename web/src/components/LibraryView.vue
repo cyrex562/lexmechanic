@@ -20,6 +20,7 @@ import AnnotationsBrowser from "./AnnotationsBrowser.vue";
 import PolishDialog from "./PolishDialog.vue";
 import HelpDialog from "./HelpDialog.vue";
 import TrashDialog from "./TrashDialog.vue";
+import UserMenu from "./UserMenu.vue";
 import ImportFolderDialog from "./ImportFolderDialog.vue";
 import { scanPromptHint, scanPromptText, shouldPrompt } from "../library/scanPrompt";
 import { addBook, catalogDownloadUrl, fetchBooks, fetchFieldMetadata, fetchNaming, fetchSavedSearches, fetchVirtualLibraries, libraryExportUrl, search, setFields, setSavedSearch, setVirtualLibrary } from "../library/api";
@@ -1016,7 +1017,7 @@ async function onImported() {
 // What the library says about itself, and the banners and prompts that hang off
 // it (../library/useLibraryInfo.ts).
 const {
-  libraryName, libraryPath, copyTargets, banner, bannerDismissed,
+  libraryName, libraryPath, copyTargets, currentUser, banner, bannerDismissed,
   changeLogWarning, changeLogRepairBusy, changeLogRepairError, refreshChangeLogStatus, repairChangeLogNow,
   loadLibraryInfo, markRowsReady,
   untracked, scanPromptDismissed, promptScanBusy, promptScanProgress, promptScanSummary, promptScanError, scanFromPrompt, stopPromptScan, dismissScanPrompt, closeScanResult,
@@ -2149,6 +2150,7 @@ function onHelpRun(id: LibraryActionId) {
       <span v-if="selectedIds.size > 0" class="status-sel">{{ selectedIds.size.toLocaleString() }} selected</span>
       <span v-if="markedIds.size > 0" class="status-sel">{{ markedIds.size }} marked</span>
       <span class="status-spacer"></span>
+      <UserMenu v-if="currentUser" :user="currentUser" />
       <span class="status-sort">Sorted by {{ sortSummary }}</span>
       <button type="button" class="status-toggle" :class="{ active: sidebarShown }" :aria-pressed="sidebarShown" title="Show or hide the category browser" @click="togglePanel('sidebar')">Categories</button>
       <button type="button" class="status-toggle" :class="{ active: detailsShown }" :aria-pressed="detailsShown" title="Show or hide book details" @click="togglePanel('details')">Details</button>

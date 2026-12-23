@@ -54,6 +54,9 @@
 //! - [`users`]: the user credential store (`users.py`'s `UserManager`,
 //!   CRUD + password check only -- see that module's doc for what's
 //!   deferred).
+//! - [`session_auth`], [`trust`], [`route_access`]: browser login (`/login`,
+//!   `/logout`, a session cookie), trusted hosts/proxies for remote access, and
+//!   the read-only-user route classification (T37).
 //! - [`auth`]: HTTP Basic authentication (`auth.py`, restricted to
 //!   Basic -- Digest is deferred, see that module's doc), applied as a
 //!   blanket `axum` middleware layer over every route in [`router`]
@@ -107,11 +110,10 @@
 //!   `ServerOptions::use_bonjour` is set -- see that module's own doc.
 //!
 //! `manage_users_cli.py` is partially covered by this crate's own
-//! `main.rs` binary directly (`--add-user`/`--remove-user`/
-//! `--list-users`/`--set-readonly`/`--change-password` convenience
-//! flags around `users::UserManager`), not this library crate itself
-//! -- see `main.rs`'s own doc for exactly what's covered and what
-//! isn't (`change_set_password`, `libraries`).
+//! `main.rs` binary's `users add|remove|passwd|list|readonly`
+//! subcommand ([`users_cli`], around `users::UserManager`), not this
+//! library crate itself -- see `main.rs`'s own doc for exactly what's
+//! covered and what isn't (`change_set_password`, `libraries`).
 //!
 //! - [`jobs`]: background job management (`jobs.py`, issue #428) --
 //!   real bounded-concurrency task tracking with status polling and
@@ -221,7 +223,11 @@ pub mod template_tester;
 pub mod tts;
 pub mod tweak;
 pub mod users;
+pub mod route_access;
+pub mod session_auth;
+pub mod trust;
 pub mod users_api;
+pub mod users_cli;
 pub mod upload;
 pub mod utils;
 pub mod web_socket;
@@ -341,11 +347,10 @@ async fn static_cache_headers(request: axum::extract::Request, next: axum::middl
 }
 
 /// Builds the `axum::Router` for this increment's endpoints. When
-/// `state.auth` is set, every route requires HTTP Basic credentials
-/// (see `auth::require_auth`) -- there are no public/unauthenticated
-/// routes in this increment (upstream exempts some, e.g. `/static`,
-/// via each `@endpoint`'s own `auth_required=False`; nothing in this
-/// increment needs that yet).
+/// `state.auth` is set, every route requires a login session or HTTP Basic
+/// credentials (see `auth::require_auth`), except `/login`, `/logout` and
+/// `/mathjax` -- upstream exempts some others, e.g. `/static`, via each
+/// `@endpoint`'s own `auth_required=False`; nothing here needs that yet.
 pub fn router(state: AppState) -> axum::Router {
     use axum::extract::DefaultBodyLimit;
     use axum::middleware;
@@ -579,17 +584,27 @@ pub fn router(state: AppState) -> axum::Router {
         None => api,
     };
 
-    let api = api.route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth));
+    // `layer`, not `route_layer`: `route_layer` skips the fallback, and the
+    // fallback is what serves `index.html`. With a login page to redirect to,
+    // an unauthenticated browser must be sent there from `/` as well, and the
+    // app's own files must not be served to someone who has not signed in.
+    let api = api.layer(middleware::from_fn_with_state(state.clone(), auth::require_auth));
+
+    // `/login` and `/logout` are outside the auth layer (they are how you get
+    // past it) but inside the guard below, so a cross-site form cannot post to
+    // them. Both answer 404 when login is not enabled.
+    let login_routes = axum::Router::new()
+        .route("/login", get(session_auth::login_form).post(session_auth::login))
+        .route("/logout", post(session_auth::logout));
 
     // `/mathjax`/`/mathjax/{*which}` (issue #484) are the one real
     // exemption from the auth layer above -- upstream's own
     // `auth_required=False`, since a reader page can reference these
     // assets from contexts where re-authenticating isn't practical,
     // and the bundle has no per-library/per-user content to protect.
-    // Merged in *after* `route_layer` runs (not registered on `api`
-    // before it), since `route_layer` only wraps whatever routes exist
-    // on the router at the moment it's called -- see `mathjax`'s own
-    // module doc.
+    // Merged in *after* the auth layer is applied (not registered on `api`
+    // before it), since a layer wraps whatever routes exist on the router at
+    // the moment it's called -- see `mathjax`'s own module doc.
     let mathjax_routes = axum::Router::new().route("/mathjax", get(mathjax::mathjax_root)).route("/mathjax/{*which}", get(mathjax::mathjax_file));
 
     // Axum's own default body limit is 2MB, which is far below what a
@@ -607,6 +622,7 @@ pub fn router(state: AppState) -> axum::Router {
     // handler. See `guard`'s module doc.
     let guard_state = state.clone();
     api.merge(mathjax_routes)
+        .merge(login_routes)
         .with_state(state)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(guard_state, guard::require_same_site))
@@ -893,3 +909,6 @@ mod compare_and_move_tests;
 
 #[cfg(test)]
 mod hardening_tests;
+
+#[cfg(test)]
+mod remote_access_tests;
