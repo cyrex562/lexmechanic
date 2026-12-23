@@ -1335,7 +1335,7 @@ fn is_worker_failure(error: &anyhow::Error) -> bool {
 /// [`WorkerFailure`] whose text is `crashed: ...` or `timed out: ...`.
 pub fn fingerprint_via_pool(pool: &crate::pdf_worker::Pool, path: &Path) -> Result<PdfFingerprint> {
     use crate::pdf_worker::{Reply, Request};
-    let reply = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: None, fingerprint: true });
+    let reply = pool.run(Request { id: 0, path: path.to_string_lossy().to_string(), cover_width: None, fingerprint: true, ..Default::default() });
     match reply {
         Reply::Done(resp) => {
             if resp.unavailable {

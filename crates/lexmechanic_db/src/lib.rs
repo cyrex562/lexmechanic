@@ -25,6 +25,7 @@ pub mod retitle;
 pub mod resolve;
 pub mod pdf_similarity;
 pub mod pdf_worker;
+pub mod identifier_harvest;
 pub mod absorb;
 pub mod enrich_batch;
 pub mod custom_columns;
