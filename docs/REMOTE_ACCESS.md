@@ -13,7 +13,8 @@ phone ──https──> tailscale (box.tailnet.ts.net:443) ──http, from 127
 - The server listens on `127.0.0.1` only. Nothing else can connect to it.
 - `tailscale serve` terminates TLS with a certificate Tailscale issues for your machine's name, and forwards each request from loopback with `Host: box.tailnet.ts.net` and `X-Forwarded-For`/`X-Forwarded-Proto` set.
 - `--trusted-host box.tailnet.ts.net` tells the server that name is its own, so its DNS-rebinding and cross-site checks accept it (with any port, or none). Any other name is still refused.
-- Because every remote request arrives from loopback, **where the connection came from proves nothing**. What decides whether a request must log in is the name it was addressed to (see "Security model").
+- Because every remote request arrives from loopback, **where the connection came from proves nothing**, and neither does the name it was addressed to (a web page can rebind its own name to 127.0.0.1). The app's window is recognized by a secret instead (see "Security model").
+- **Supported: `tailscale serve` in HTTPS proxy mode, as above.** Not `tailscale serve --tcp` / `--tls-terminated-tcp` (a raw TCP forward, so the server sees neither a trusted host nor `X-Forwarded-*`, and the browser would be talking plain HTTP to it) and not Funnel (it publishes the server on the public internet, which a login screen is not designed for). The login requirement does not depend on the mode, but the `Secure` cookie, the ban address and the host check do.
 
 ## Desktop app
 
@@ -120,19 +121,32 @@ tailscale serve --bg --https=443 http://127.0.0.1:8080
 **What is protected**
 
 - Passwords are stored as argon2id hashes (default parameters, a random salt each). A database from an older build is hashed in place the first time it is opened. Verifying a user that does not exist costs the same as a wrong password, so timing does not reveal which names exist.
-- Browsers sign in at `/login` and get a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when the request arrived over HTTPS through a trusted proxy). The server keeps only the token's SHA-256. A session ends after 30 days without use, on Sign out, or when the password changes or the user is removed.
+- Browsers sign in at `/login` and get a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie. Over HTTPS through a trusted proxy it is `__Host-lm_session` with `Secure` (a browser refuses to let a sibling site set it). On plain HTTP, the local-network mode, it is `lm_session_<port>`: the `__Host-` prefix needs HTTPS, and cookies are not separated by port, so the port is in the name to keep two servers on one address from overwriting each other. On plain HTTP another site on the same host name can still plant a cookie, and the traffic itself can be read; that mode is for a network you trust. The server keeps only the token's SHA-256. A session ends after 30 days without use, on Sign out, or when the password changes or the user is removed.
 - HTTP Basic still works on every route, for OPDS e-readers and calibre-compatible tools. Basic carries the password on every request, so use it over HTTPS (Tailscale) or a network you trust.
 - Failed logins (form or Basic) count towards a ban keyed on the client's address: the last `X-Forwarded-For` hop, but only when the TCP peer is a trusted proxy. A client on the LAN cannot choose the address it is banned under.
-- Read-only users can look and cannot change anything: any request other than `GET`/`HEAD`/`OPTIONS` is refused with 403, except a short list of `POST`s that only read or save the user's own settings (`route_access.rs`). A test fails when a route is added without being classified.
+- Read-only users can look and cannot change anything. Each request is classified by method **and** route, not by method alone: it is refused with 403 unless it is a plain `GET`/`HEAD` or one of a short list of `POST`s that only read or save the user's own settings (`route_access.rs`). Some `GET`s were writes (a job-status poll that finishes a job and adds files) and are refused for read-only users whatever the method. A test parses the router and fails when a route is added, or a handler is added next to a `GET`, without being classified, and when the router uses `any`, `on`, `nest` or `route_service`.
+- Book content (`/get`, `/book-file`, a book's data files) is served with `Content-Security-Policy: sandbox` and `nosniff`, so a script inside a book's HTML or SVG cannot run as the signed-in user if the file is opened as a page. The reader is not affected: it fetches book files and renders them itself.
+- Password checks run at most four at a time, and an attempt counts toward the ban before its check runs, so a burst of parallel guesses cannot all be in flight before the ban takes effect. A wrong "old password" on `/users/change-pw` counts too.
+- A network user is not told the library's path on the server's disk.
 - The Host and Origin checks still apply to every route: a page on another site cannot post to the server, and an unknown host name is refused.
 
 **The rule for the desktop**
 
-The app's own window must work without a login, even with remote access on. A request is treated as the machine's owner only when the server was started with `--local-owner` (the app does this; a headless server does not) **and** the request comes from a loopback address, names a loopback address in `Host`, and carries no `X-Forwarded-*`, `Forwarded` or `X-Real-IP` header. A request through `tailscale serve` comes from loopback too, but names the tailnet host, so it must log in.
+The app's own window must work without a login, even with remote access on. It is **not** recognized by the address or the name it uses: a connection from loopback with `Host: 127.0.0.1` is also what a web page in your browser looks like after a DNS-rebinding attack, so neither can mean "the owner".
+
+Instead, each time the app starts it makes a random 256-bit secret and gives it to the server it spawns in the environment (`LEXMECHANIC_OWNER_SECRET`, never an argument: every process can read those). The server treats a request as the machine's owner only when it was started with `--local-owner` **and** has that secret, **and** comes from a loopback address, **and** carries no `X-Forwarded-*`, `Forwarded` or `X-Real-IP` header. The secret reaches the two clients that are the app's own:
+
+- the window is opened at `/owner-login?token=...`, a one-time URL: the server compares the token in constant time, answers once with an `HttpOnly; SameSite=Strict` cookie (a digest of the secret, scoped to that origin) and redirects to the page. A second use of the token is refused;
+- the app's own HTTP client (uploads, scanning, opening a book) sends the secret in an `X-Lexmechanic-Owner` header.
+
+Without `--local-owner`, or without the secret, nobody is the owner: a headless server never has one. A page that rebound its name is another origin, so it never gets the cookie. With remote access off the server does not ask anyone to sign in at all, as before.
+
+The app's commands (create a login, open the server to the network) are granted to the served UI for **exactly the origin the window loads** (`http://127.0.0.1:<this launch's port>`), not to any loopback page.
 
 **What is not protected**
 
-- **Other programs on the server's machine.** Anything that can connect to `127.0.0.1:<port>` and name a loopback host is the owner, exactly as it is without remote access. On a shared computer, anyone with a shell can read the library anyway, but note it. Headless servers do not set `--local-owner`, so there everything logs in, local or not.
+- **Other programs on the server's machine** that can read the app's process (same account) can learn the owner secret, as they could read the library files anyway. Programs that merely connect to `127.0.0.1:<port>` are not the owner and must sign in. With remote access off there is no login at all, as in calibre: any local program can use the server.
+- **A shared `users.sqlite`.** Passwords are hashed in place the first time the file is opened. calibre's own server, pointed at the same file afterward, can no longer verify anyone. Do not share the file between the two servers.
 - **Per-user library restrictions** (calibre's `restriction` column) are not enforced: a user sees every library the server hosts.
 - **A logged-in read-write user is trusted.** The server has routes that take a folder path on the server (import a folder, save to disk, move or reorganize a library). A remote user with write access can use them. Give people who should not have that a read-only account.
 - **Local network mode is plain HTTP**, as described above.

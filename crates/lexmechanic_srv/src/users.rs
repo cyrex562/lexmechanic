@@ -18,7 +18,10 @@
 //! The `pw` column holds an argon2id PHC string (default parameters, a random
 //! salt per password). A database written by an older build, or by calibre
 //! itself, has plaintext in that column; [`UserManager::new`] hashes those rows
-//! in place, once, in a transaction. There is deliberately no accessor that
+//! in place, once, in a transaction. **The migration is one-way:** a
+//! `users.sqlite` that calibre's own server also reads stops working there
+//! afterwards (it compares the column to the plaintext digest input), so do not
+//! point both servers at one file. There is deliberately no accessor that
 //! returns a password -- [`UserManager::verify`] is the only way to use one.
 //!
 //! # Login sessions
@@ -100,6 +103,11 @@ pub struct UserInfo {
 
 /// Port of `validate_username`.
 pub fn validate_username(username: &str) -> Option<String> {
+    // A leading hyphen would be read as an option by any command line that takes the
+    // name as an argument (the `users` command, and the desktop app calling it).
+    if username.starts_with('-') {
+        return Some("A username cannot start with a hyphen".to_string());
+    }
     if username.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ')) {
         return Some(
             "For maximum compatibility you should use only the letters A-Z, the numbers 0-9, spaces, underscores and hyphens in the username"
@@ -107,6 +115,12 @@ pub fn validate_username(username: &str) -> Option<String> {
         );
     }
     None
+}
+
+/// Whether `pw` is a complete argon2 PHC hash string (algorithm, parameters, salt
+/// and hash), not merely something that starts like one.
+fn is_argon2_hash(pw: &str) -> bool {
+    argon2::password_hash::PasswordHash::new(pw).is_ok_and(|h| h.algorithm.as_str().starts_with("argon2") && h.hash.is_some() && h.salt.is_some())
 }
 
 /// Port of `validate_password`.
@@ -173,15 +187,18 @@ impl UserManager {
         Ok(mgr)
     }
 
-    /// Hashes every `pw` that is not already an argon2 PHC string, in one
+    /// Hashes every `pw` that is not already a PHC hash string, in one
     /// transaction: either every row is migrated or none is, so a crash cannot
     /// leave a database that is half plaintext and looks finished.
     fn hash_plaintext_passwords(&self) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let plain: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare("SELECT id, pw FROM users WHERE pw NOT LIKE '$argon2%'")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            rows
+            let mut stmt = conn.prepare("SELECT id, pw FROM users")?;
+            let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            // A real parse, not a prefix test: SQLite's LIKE is case-insensitive, so
+            // `$ARGON2...` as a plaintext password would have been "already hashed" and
+            // then never matched anything. Only a value that parses as a PHC hash is one.
+            rows.into_iter().filter(|(_, pw)| !is_argon2_hash(pw)).collect()
         };
         if plain.is_empty() {
             return Ok(());
@@ -474,6 +491,33 @@ mod tests {
     fn add_user_rejects_a_non_ascii_password() {
         let (_dir, mgr) = test_manager();
         assert!(mgr.add_user("alice", "h\u{00fc}nter2", false).is_err());
+    }
+
+    #[test]
+    fn a_leading_hyphen_is_not_a_username() {
+        assert!(validate_username("-rf").is_some());
+        assert!(validate_username("--help").is_some());
+        assert!(validate_username("a-b").is_none());
+    }
+
+    #[test]
+    fn migration_hashes_look_alikes_and_leaves_real_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.sqlite");
+        let real = hash_password("hunter2").unwrap();
+        {
+            let mgr = UserManager::new(&path).unwrap();
+            mgr.add_user("real", "x", false).unwrap();
+            let conn = mgr.conn.lock().unwrap();
+            conn.execute("UPDATE users SET pw=?1 WHERE name='real'", [&real]).unwrap();
+            // Plaintext passwords that merely look like a hash prefix, in either case.
+            conn.execute("INSERT INTO users (name, pw, restriction, readonly, misc_data) VALUES ('upper', '$ARGON2id$notreal', '{}', 'n', '{}')", []).unwrap();
+            conn.execute("INSERT INTO users (name, pw, restriction, readonly, misc_data) VALUES ('lower', '$argon2id-but-plain', '{}', 'n', '{}')", []).unwrap();
+        }
+        let mgr = UserManager::new(&path).unwrap();
+        assert!(mgr.verify("real", "hunter2"), "a real hash is untouched");
+        assert!(mgr.verify("upper", "$ARGON2id$notreal"));
+        assert!(mgr.verify("lower", "$argon2id-but-plain"));
     }
 
     #[test]

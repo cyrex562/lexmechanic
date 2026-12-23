@@ -80,8 +80,22 @@ fn split_authority(authority: &str) -> (String, Option<u16>) {
     }
 }
 
+/// Whether a host name (no port) is this machine.
+///
+/// Deliberately narrow: `localhost` itself, or a literal loopback IP. A name that
+/// merely *starts* with `127.` (`127.attacker.example`) or ends in `.localhost`
+/// is attacker-controllable DNS, which is exactly what a rebinding attack uses,
+/// and must not pass as "this machine".
 fn is_loopback_name(host: &str) -> bool {
-    host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host == "127.0.0.1" || host.starts_with("127.")
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::trust::canonical_ip(ip).is_loopback(),
+        Err(_) => false,
+    }
 }
 
 /// Whether a `Host` value names a loopback address, whatever its port.

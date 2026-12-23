@@ -877,7 +877,12 @@ pub async fn library_info(State(state): State<AppState>, user: Option<Extension<
         // Before this the name was the hardcoded string "Lexmechanic
         // Library" and the path was not exposed at all, so nothing on
         // screen could tell one library from another.
-        "library_path": path.to_string_lossy(),
+        //
+        // Not for someone who signed in over the network: a path on the server's disk
+        // (with the owner's account name in it) is of no use to them and is a free
+        // reconnaissance gift. The desktop app (the local owner, and a server with
+        // login off) still gets it.
+        "library_path": if user.is_some() { String::new() } else { path.to_string_lossy().into_owned() },
         // Where the library lives and what that implies (#258): the
         // storage tier (`network` for an SMB/NFS share), the SQLite
         // journal mode in effect (`delete` on a network tier, never

@@ -22,6 +22,7 @@ mod folder_check;
 mod library_import;
 mod logs;
 mod menu;
+mod owner;
 mod page_event;
 mod remote_access;
 mod server;
@@ -112,7 +113,7 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf, landing: &st
     let also_serve = settings::list_recent_libraries(app);
     // A log that cannot be opened must not stop the library opening.
     let log = logs::rotate_server_log(&log_dir).map_err(|e| logs::append_app_log(&log_dir, &format!("cannot open server log: {e}"))).ok();
-    let mut child = server::spawn(&bin, &library_path, &static_dir, port, &listen_on, &remote_flags, pdfium.as_deref(), &also_serve, log).map_err(|e| format!("could not start {}: {e}", bin.display()))?;
+    let mut child = server::spawn(&bin, &library_path, &static_dir, port, &listen_on, &remote_flags, owner::secret(), pdfium.as_deref(), &also_serve, log).map_err(|e| format!("could not start {}: {e}", bin.display()))?;
 
     // Opening a large library (a NAS-sized metadata.db, a change-log replay)
     // can take well over ten seconds before the server binds its port.
@@ -132,7 +133,11 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf, landing: &st
     }
     *state.0.lock().unwrap() = Some((child, port));
 
-    let url = Url::parse(&format!("http://127.0.0.1:{port}{landing}")).map_err(|e| e.to_string())?;
+    // The served UI may call the app's commands from exactly this origin, and no other.
+    app.add_capability(owner::served_ui_capability(include_str!("../capabilities/served-ui.json"), port)?).map_err(|e| e.to_string())?;
+    // Through the one-time owner login, so the window is the machine's owner even when
+    // the server asks everyone else to sign in. With login off it is just a redirect.
+    let url = Url::parse(&owner::login_url(port, landing)).map_err(|e| e.to_string())?;
     let window = app.get_webview_window("main").ok_or("no main window")?;
     window.navigate(url).map_err(|e| e.to_string())?;
 
@@ -565,7 +570,7 @@ async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 /// (issue #818) so the two paths cannot disagree about duplicate
 /// handling or error reporting.
 async fn add_files_via_server(port: u16, files: &[std::path::PathBuf]) -> AddFolderResult {
-    let client = reqwest::Client::new();
+    let client = owner::client();
     let mut result = AddFolderResult::default();
     for path in files {
         let filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -811,7 +816,7 @@ async fn fetch_book_relative_path(port: u16, book_id: i32) -> Result<String, Str
 /// by lowercase format), through the running server.
 async fn fetch_book_location(port: u16, book_id: i32) -> Result<(String, std::collections::HashMap<String, String>), String> {
     let url = format!("http://127.0.0.1:{port}/ajax/book/{book_id}");
-    let response = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+    let response = owner::client().get(&url).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("no book with id {book_id}"));
     }
@@ -834,7 +839,7 @@ async fn fetch_book_location(port: u16, book_id: i32) -> Result<(String, std::co
 /// network, and not worth undoing for the desktop case.
 async fn fetch_book_format(port: u16, book_id: i32, ext: &str) -> Result<Vec<u8>, String> {
     let url = format!("http://127.0.0.1:{port}/get/{ext}/{book_id}");
-    let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+    let resp = owner::client().get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("could not fetch the {} for book {book_id}: HTTP {}", ext.to_uppercase(), resp.status()));
     }
@@ -932,7 +937,7 @@ async fn repack_book(state: State<'_, ServerState>, app: AppHandle, book_id: i32
 
     let url = format!("http://127.0.0.1:{port}/cdb/set-fields/{book_id}");
     let body = serde_json::json!({ "changes": { "added_formats": [{ "ext": ext, "data_url": data_url }] } });
-    let resp = reqwest::Client::new().post(&url).json(&body).send().await.map_err(|e| e.to_string())?;
+    let resp = owner::client().post(&url).json(&body).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("could not store the rebuilt book: HTTP {}", resp.status()));
     }
@@ -1098,7 +1103,7 @@ async fn scan_library_via_server(port: u16) -> Result<serde_json::Value, String>
     // added), and it is its own loop, so holding this request open blocks
     // nothing else. The job itself is visible, and cancellable, in the page.
     let url = format!("http://127.0.0.1:{port}/scan-library/-?wait=true");
-    let resp = reqwest::Client::new().post(&url).send().await.map_err(|e| e.to_string())?;
+    let resp = owner::client().post(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -1547,17 +1552,24 @@ mod acl_tests {
         }
     }
 
-    /// The port is chosen at startup, so the grant has to cover any of
-    /// them. A fixed port here would work until the first collision.
+    /// The port is chosen at startup, so the grant is made at runtime for the one
+    /// origin the window loads (see `owner::served_ui_capability`), never as a wildcard
+    /// over loopback: another program's page on another port must not be able to
+    /// create logins or open the server to the network through the app's commands.
     #[test]
-    fn the_remote_grant_covers_a_loopback_origin_on_any_port() {
+    fn the_served_ui_grant_is_never_a_wildcard() {
         let json: serde_json::Value = serde_json::from_str(SERVED_UI).unwrap();
-        let urls: Vec<&str> = json["remote"]["urls"].as_array().unwrap().iter().map(|u| u.as_str().unwrap()).collect();
-        assert!(urls.iter().any(|u| u.starts_with("http://127.0.0.1:")), "no loopback grant: {urls:?}");
-        assert!(
-            urls.iter().all(|u| u.ends_with(":*")),
-            "a fixed port would break as soon as it is taken: {urls:?}"
-        );
+        let urls: Vec<&str> = json["remote"]["urls"].as_array().map(|a| a.iter().map(|u| u.as_str().unwrap()).collect()).unwrap_or_default();
+        assert!(urls.iter().all(|u| !u.contains('*')), "a wildcard origin grants the app's commands to any page on it: {urls:?}");
+        assert!(!SERVED_UI.contains("localhost:*") && !SERVED_UI.contains("127.0.0.1:*"));
+    }
+
+    /// The template is only a template: with it enabled at build time its placeholder
+    /// origin would be a real grant.
+    #[test]
+    fn only_the_splash_capability_is_enabled_at_build_time() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["app"]["security"]["capabilities"], serde_json::json!(["app-local"]));
     }
 }
 

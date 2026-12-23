@@ -1,14 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "served-ui",
-  "description": "The library UI served by the lexmechanic_srv this app spawns. It runs on a loopback origin with a port chosen at startup, so it is remote content by Tauri's reckoning and needs its commands granted explicitly.",
+  "description": "TEMPLATE, not enabled at build time (tauri.conf.json lists only app-local). The library UI served by the lexmechanic_srv this app spawns is remote content by Tauri's reckoning, on a port chosen at startup; owner::served_ui_capability grants these commands at runtime to that one origin, replacing the placeholder URL here.",
   "windows": [
     "main"
   ],
   "remote": {
     "urls": [
-      "http://127.0.0.1:*",
-      "http://localhost:*"
+      "http://127.0.0.1:1"
     ]
   },
   "permissions": [

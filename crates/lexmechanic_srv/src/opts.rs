@@ -16,6 +16,39 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+/// The per-launch secret that proves a request comes from the desktop app's own
+/// window (see `trust`): 256 random bits the app generates, passes to the server
+/// in the environment, and presents as a cookie (the window) or a header (the
+/// app's own HTTP client). Debug prints nothing of it.
+#[derive(Clone)]
+pub struct OwnerSecret(pub String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl OwnerSecret {
+    /// The shortest secret accepted: 32 hex characters is 128 bits; the app sends 64.
+    pub const MIN_LEN: usize = 32;
+
+    pub fn new(value: String) -> Option<OwnerSecret> {
+        (value.len() >= Self::MIN_LEN).then(|| OwnerSecret(value, Default::default()))
+    }
+
+    /// Spends the one-time `/owner-login` token: true the first time only.
+    pub fn claim(&self) -> bool {
+        !self.1.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for OwnerSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for OwnerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerSecret(..)")
+    }
+}
+
 /// Port of `raw_options`/`Options`.
 #[derive(Debug, Clone, Parser, Serialize, Deserialize)]
 #[command(about = "Lexmechanic content server")]
@@ -137,6 +170,11 @@ pub struct ServerOptions {
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub local_owner: bool,
+    /// Set by `main` from `LEXMECHANIC_OWNER_SECRET`, never from the command line (an
+    /// argument is visible to every user of the machine). See [`OwnerSecret`].
+    #[arg(skip)]
+    #[serde(skip)]
+    pub owner_secret: Option<OwnerSecret>,
     /// Comma separated list of user-defined metadata fields to hide from OPDS/mobile views
     #[arg(long)]
     pub ignored_fields: Option<String>,

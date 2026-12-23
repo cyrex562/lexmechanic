@@ -71,7 +71,7 @@ fn set_cookie(resp: &Response<Body>) -> String {
     resp.headers().get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>().join("\n")
 }
 
-/// `lm_session=<token>` out of a login response, ready to send back.
+/// `lm_session_<port>=<token>` out of a login response, ready to send back.
 fn cookie_pair(resp: &Response<Body>) -> String {
     let all = set_cookie(resp);
     all.split(';').next().unwrap().to_string()
@@ -100,7 +100,7 @@ async fn login_sets_a_strict_http_only_cookie_and_the_cookie_authenticates() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[header::LOCATION], "/");
     let cookie = set_cookie(&resp);
-    for flag in ["lm_session=", "HttpOnly", "SameSite=Strict", "Path=/"] {
+    for flag in ["lm_session_8080=", "HttpOnly", "SameSite=Strict", "Path=/"] {
         assert!(cookie.contains(flag), "{cookie}");
     }
     assert!(!cookie.contains("Secure"), "plain http must not get a Secure cookie: {cookie}");
@@ -108,7 +108,7 @@ async fn login_sets_a_strict_http_only_cookie_and_the_cookie_authenticates() {
     let pair = cookie_pair(&resp);
     let ok = send(&state, "127.0.0.1", "GET", "/opds", &[("cookie", &pair)], "").await;
     assert_eq!(ok.status(), StatusCode::OK);
-    let bad = send(&state, "127.0.0.1", "GET", "/opds", &[("cookie", "lm_session=forged")], "").await;
+    let bad = send(&state, "127.0.0.1", "GET", "/opds", &[("cookie", "lm_session_8080=forged")], "").await;
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -118,6 +118,17 @@ async fn the_cookie_is_secure_only_behind_an_https_proxy_we_trust() {
     let behind_proxy = [("host", TAILNET), ("x-forwarded-proto", "https"), ("x-forwarded-for", "100.64.0.7")];
     let resp = login(&state, "127.0.0.1", &behind_proxy, "alice", "hunter2").await;
     assert!(set_cookie(&resp).contains("; Secure"), "{}", set_cookie(&resp));
+    // Over https the cookie is `__Host-` prefixed (a sibling site cannot plant it), and
+    // that name is the only one honored there.
+    assert!(set_cookie(&resp).starts_with("__Host-lm_session="), "{}", set_cookie(&resp));
+    let pair = cookie_pair(&resp);
+    let mut authed = behind_proxy.to_vec();
+    authed.push(("cookie", pair.as_str()));
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &authed, "").await.status(), StatusCode::OK);
+    let plain = pair.replacen("__Host-lm_session", "lm_session_8080", 1);
+    let mut planted = behind_proxy.to_vec();
+    planted.push(("cookie", plain.as_str()));
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &planted, "").await.status(), StatusCode::UNAUTHORIZED, "a plain-named cookie is not accepted over https");
 
     // The proxy said http (or nothing): not Secure.
     let resp = login(&state, "127.0.0.1", &[("host", TAILNET), ("x-forwarded-proto", "http")], "alice", "hunter2").await;
@@ -147,7 +158,7 @@ async fn json_login_works_and_the_login_page_is_plain_html() {
     let (_d, state) = state_with(tailnet_opts());
     let resp = send(&state, "127.0.0.1", "POST", "/login", &[("host", TAILNET), ("content-type", "application/json")], r#"{"username":"alice","password":"hunter2"}"#).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(set_cookie(&resp).contains("lm_session="));
+    assert!(set_cookie(&resp).contains("lm_session_8080="));
     let page = send(&state, "127.0.0.1", "GET", "/login?next=%2Fread%2F1", &[("host", TAILNET)], "").await;
     assert_eq!(page.status(), StatusCode::OK);
     let html = text(page).await;
@@ -210,7 +221,7 @@ async fn an_expired_session_is_refused() {
     let stale = gate.users.create_session_at("alice", "ua", now - crate::users::SESSION_IDLE_SECS - 100).unwrap();
     let fresh = gate.users.create_session_at("alice", "ua", now - 3600).unwrap();
     let call = |t: &str| {
-        let c = format!("lm_session={t}");
+        let c = format!("lm_session_8080={t}");
         let state = state.clone();
         async move { send(&state, "127.0.0.1", "GET", "/opds", &[("host", TAILNET), ("cookie", c.as_str())], "").await.status() }
     };
@@ -331,38 +342,121 @@ async fn a_loopback_peer_with_the_trusted_host_must_log_in() {
     assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &with, "").await.status(), StatusCode::OK);
 }
 
+const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// What the desktop app runs: `--local-owner` and the per-launch secret.
+fn owner_opts() -> ServerOptions {
+    ServerOptions { local_owner: true, owner_secret: crate::opts::OwnerSecret::new(SECRET.to_string()), port: 8080, ..tailnet_opts() }
+}
+
+/// The window's cookie, obtained the way the app does: opening `/owner-login`.
+async fn owner_cookie(state: &AppState) -> String {
+    let resp = send(state, "127.0.0.1", "GET", &format!("/owner-login?token={SECRET}&next=/mobile"), &[("host", "127.0.0.1:8080")], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{}", set_cookie(&resp));
+    assert_eq!(resp.headers()[header::LOCATION], "/mobile");
+    cookie_pair(&resp)
+}
+
 #[tokio::test]
 async fn the_desktop_window_needs_no_login_even_with_remote_access_on() {
-    let (_d, state) = state_with(ServerOptions { local_owner: true, port: 8080, ..tailnet_opts() });
-    // What the app's webview and its own reqwest client send: loopback, loopback Host, the Tauri origin.
-    let desktop = [("host", "127.0.0.1:8080")];
+    let (_d, state) = state_with(owner_opts());
+    // Before the window has been given its cookie it is nobody, whatever it names.
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = send(&state, "127.0.0.1", "GET", &format!("/owner-login?token={SECRET}&next=/mobile"), &[("host", "127.0.0.1:8080")], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let set = set_cookie(&resp);
+    for flag in ["lm_owner_8080=", "HttpOnly", "SameSite=Strict", "Path=/"] {
+        assert!(set.contains(flag), "{set}");
+    }
+    assert!(!set.contains(SECRET), "the cookie holds a digest, not the secret");
+    let pair = cookie_pair(&resp);
+
+    let desktop = [("host", "127.0.0.1:8080"), ("cookie", pair.as_str())];
     assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &desktop, "").await.status(), StatusCode::OK);
-    let tauri_post = [("host", "127.0.0.1:8080"), ("origin", "tauri://localhost"), ("content-type", "application/json")];
+    let tauri_post = [("host", "127.0.0.1:8080"), ("origin", "tauri://localhost"), ("content-type", "application/json"), ("cookie", pair.as_str())];
     let resp = send(&state, "127.0.0.1", "POST", "/ajax/session-data", &tauri_post, "{}").await;
     assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     assert_ne!(resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(send(&state, "::1", "GET", "/opds", &[("host", "localhost:8080")], "").await.status(), StatusCode::OK);
+    assert_eq!(send(&state, "::1", "GET", "/opds", &[("host", "localhost:8080"), ("cookie", pair.as_str())], "").await.status(), StatusCode::OK);
 
     // The window is not a user: the user menu has nobody to show.
     let info = send(&state, "127.0.0.1", "GET", "/ajax/library-info", &desktop, "").await;
     let body: serde_json::Value = serde_json::from_str(&text(info).await).unwrap();
     assert!(body["user"].is_null());
+    assert!(!body["library_path"].as_str().unwrap().is_empty(), "the desktop app still learns the library path");
+
+    // The app's own HTTP client has no cookie jar: it sends the secret as a header.
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080"), ("x-lexmechanic-owner", SECRET)], "").await.status(), StatusCode::OK);
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[("x-lexmechanic-owner", "wrong")], "").await.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn local_owner_is_off_unless_asked_for_and_needs_every_part_of_the_rule() {
-    // A headless server on loopback with --auth: curl from the same machine logs in like anyone.
-    let (_d, headless) = state_with(ServerOptions { auth: true, listen_on: Some("127.0.0.1".into()), ..ServerOptions::default() });
-    assert_eq!(send(&headless, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::UNAUTHORIZED);
+async fn dns_rebinding_does_not_make_a_web_page_the_owner() {
+    let (_d, state) = state_with(owner_opts());
+    // A page whose name was rebound to 127.0.0.1 reaches the server from loopback with its own
+    // Host. None of these may be the owner; the old rule would have waved `127.` names through.
+    for host in ["127.attacker.example:8080", "127.0.0.1.attacker.example", "evil.localhost:8080", "attacker.example:8080"] {
+        let resp = send(&state, "127.0.0.1", "GET", "/opds", &[("host", host)], "").await;
+        assert!(matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), "{host}: {}", resp.status());
+    }
+    // And a real loopback Host without the secret is still nobody.
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[("host", "localhost:8080")], "").await.status(), StatusCode::UNAUTHORIZED);
+    // Even with the guard's loopback test narrowed, a rebound name is refused when auth is off too.
+    let (_d2, open) = state_with(ServerOptions::default());
+    let mut no_auth = open.clone();
+    no_auth.auth = None;
+    assert_eq!(send(&no_auth, "127.0.0.1", "GET", "/opds", &[("host", "127.attacker.example:8080")], "").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&no_auth, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::OK);
+}
 
-    let (_d2, state) = state_with(ServerOptions { local_owner: true, ..tailnet_opts() });
+#[tokio::test]
+async fn the_owner_token_works_once_from_loopback_only_and_only_when_right() {
+    let (_d, state) = state_with(owner_opts());
     let host = ("host", "127.0.0.1:8080");
-    // A forwarding header gives a proxy away even when Host was left alone.
-    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[host, ("x-forwarded-for", "100.64.0.7")], "").await.status(), StatusCode::UNAUTHORIZED);
-    // Not from this machine.
-    assert_eq!(send(&state, "192.168.1.9", "GET", "/opds", &[host], "").await.status(), StatusCode::UNAUTHORIZED);
-    // No Host at all.
-    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &[], "").await.status(), StatusCode::UNAUTHORIZED);
+    for bad in ["wrong", "", &SECRET[..40]] {
+        let resp = send(&state, "127.0.0.1", "GET", &format!("/owner-login?token={bad}"), &[host], "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "token {bad:?}");
+        assert!(set_cookie(&resp).is_empty());
+    }
+    // From the network, or through a proxy, even the right token is refused (and not spent).
+    let uri = format!("/owner-login?token={SECRET}");
+    assert_eq!(send(&state, "192.168.1.9", "GET", &uri, &[host], "").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&state, "127.0.0.1", "GET", &uri, &[("host", TAILNET), ("x-forwarded-for", "100.64.0.7")], "").await.status(), StatusCode::FORBIDDEN);
+    // The first use works; a replay does not.
+    assert_eq!(send(&state, "127.0.0.1", "GET", &uri, &[host], "").await.status(), StatusCode::SEE_OTHER);
+    assert_eq!(send(&state, "127.0.0.1", "GET", &uri, &[host], "").await.status(), StatusCode::FORBIDDEN);
+    // `next` cannot send the window anywhere else.
+    let (_d2, fresh) = state_with(owner_opts());
+    let resp = send(&fresh, "127.0.0.1", "GET", &format!("/owner-login?token={SECRET}&next=//evil.example"), &[host], "").await;
+    assert_eq!(resp.headers()[header::LOCATION], "/");
+}
+
+#[tokio::test]
+async fn the_owner_cookie_does_not_help_through_a_proxy_and_there_is_no_owner_without_a_secret() {
+    let (_d, state) = state_with(owner_opts());
+    let pair = owner_cookie(&state).await;
+    let through_proxy = [("host", TAILNET), ("x-forwarded-for", "100.64.0.7"), ("cookie", pair.as_str())];
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &through_proxy, "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&state, "192.168.1.9", "GET", "/opds", &[("cookie", pair.as_str())], "").await.status(), StatusCode::UNAUTHORIZED);
+
+    // `--local-owner` with no secret in the environment: nobody is the owner.
+    let (_d2, no_secret) = state_with(ServerOptions { local_owner: true, owner_secret: None, ..tailnet_opts() });
+    assert_eq!(send(&no_secret, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080"), ("x-lexmechanic-owner", SECRET)], "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&no_secret, "127.0.0.1", "GET", &format!("/owner-login?token={SECRET}"), &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::FORBIDDEN);
+    // A headless server on loopback with --auth: curl from the same machine logs in like anyone.
+    let (_d3, headless) = state_with(ServerOptions { auth: true, listen_on: Some("127.0.0.1".into()), ..ServerOptions::default() });
+    assert_eq!(send(&headless, "127.0.0.1", "GET", "/opds", &[("host", "127.0.0.1:8080")], "").await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_owner_does_not_see_the_users_library_path_when_signed_in_remotely() {
+    let (_d, state) = state_with(tailnet_opts());
+    let resp = send(&state, "127.0.0.1", "GET", "/ajax/library-info", &[("host", TAILNET), ("authorization", &basic("alice", "hunter2"))], "").await;
+    let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+    assert_eq!(body["library_path"], "", "a network user is not told where the library is on the server's disk");
+    assert_eq!(body["user"]["name"], "alice");
 }
 
 #[tokio::test]
@@ -397,6 +491,26 @@ async fn a_read_only_user_can_read_and_cannot_write() {
     let resp = send(&state, "127.0.0.1", "POST", "/metadata/search", &ro(&json), "{}").await;
     assert!(resp.status() != StatusCode::FORBIDDEN && resp.status() != StatusCode::UNAUTHORIZED, "{}", resp.status());
     assert_eq!(send(&state, "127.0.0.1", "GET", "/opds", &ro(&[]), "").await.status(), StatusCode::OK);
+    // Writes that used to hide behind GET/HEAD: refused whatever the method.
+    for (method, uri) in [
+        ("GET", "/cdb/cmd/remove/0"),
+        ("HEAD", "/cdb/cmd/remove/0"),
+        ("GET", "/conversion/start/1"),
+        ("GET", "/conversion/status/abc?abort_job=1"),
+        ("HEAD", "/conversion/status/abc"),
+        ("GET", "/news/status/abc"),
+        ("POST", "/news/status/abc"),
+        ("POST", "/plugins/inspect"),
+    ] {
+        let resp = send(&state, "127.0.0.1", method, uri, &ro(&json), r#"{"cmd":"remove","args":[[1]]}"#).await;
+        let want_forbidden = !matches!(uri, "/cdb/cmd/remove/0" | "/conversion/start/1") || method == "POST";
+        if want_forbidden {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        } else {
+            // Not routable for GET at all any more: 405, not a handler that ran.
+            assert!(resp.status() == StatusCode::METHOD_NOT_ALLOWED || resp.status() == StatusCode::FORBIDDEN, "{method} {uri}: {}", resp.status());
+        }
+    }
     // Their own state is theirs to save.
     let resp = send(&state, "127.0.0.1", "POST", "/ajax/session-data", &ro(&json), "{}").await;
     assert_eq!(resp.status(), StatusCode::OK);

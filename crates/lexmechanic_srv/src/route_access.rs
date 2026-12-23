@@ -1,9 +1,18 @@
 //! Which requests a read-only user may make.
 //!
 //! A user flagged `readonly` (calibre's own flag, enforced here since T37) may
-//! look at everything and change nothing. The rule is simple: any request with
-//! a method other than `GET`/`HEAD`/`OPTIONS` is refused with 403 -- **unless**
-//! it is listed in [`READ_ROUTES`], the handful of `POST`s that only read.
+//! look at everything and change nothing. A request is classified by its
+//! **(method, route pattern)**, not by its method alone:
+//!
+//! 1. If a [`WRITE_ROUTES`] entry matches, it is refused. These include a few
+//!    `GET`s (a job-status poll that finishes a job that adds files).
+//! 2. Else if a [`READ_ROUTES`] entry matches (the handful of `POST`s that only
+//!    read), it is allowed.
+//! 3. Else a `GET`/`HEAD`/`OPTIONS` that matches *no* registered route at all (the
+//!    static UI and its fallback) is allowed, and anything else is refused.
+//!
+//! `HEAD` is classified as `GET`: axum answers it with the `GET` handler, side
+//! effects included.
 //!
 //! Default-deny is deliberate: a route nobody classified is treated as a write,
 //! which fails closed for a read-only user and is merely inconvenient.
@@ -11,12 +20,21 @@
 //! # The tripwire
 //!
 //! Nothing in the type system says whether a route writes, so
-//! `every_unsafe_route_is_classified` reads this crate's own `router()` source
-//! and fails when a `post`/`put`/`delete`/`patch` route appears in it that is in
-//! neither [`READ_ROUTES`] nor [`WRITE_ROUTES`] (and when either list names a
-//! route that no longer exists). Adding a route therefore forces a decision
-//! about read-only users, in the same way the change-log audit forces one about
-//! the log.
+//! `every_route_is_classified` parses this crate's own `router()` source
+//! (across lines, with balanced parentheses) and fails when:
+//!
+//! - a route registers a method other than a plain `get` without being listed
+//!   in [`READ_ROUTES`] or [`WRITE_ROUTES`];
+//! - a pattern has more than one method (`get(..).post(..)`) and its `GET` is not
+//!   listed as a read-only-safe dual (`DUAL_METHOD_GET_IS_READ`) or in
+//!   [`WRITE_ROUTES`] -- that is how a write hid behind a `GET`;
+//! - the router uses a construct that registers handlers the parser cannot
+//!   see: `any(`, `on(`, `route_service`, `nest`, or a `merge` of something not
+//!   in `KNOWN_MERGES`;
+//! - either list names a route that no longer exists.
+//!
+//! Adding a route therefore forces a decision about read-only users, in the
+//! same way the change-log audit forces one about the log.
 //!
 //! # What "read" means here
 //!
@@ -24,10 +42,27 @@
 //!   annotations, the user's own session data and their own password. They are
 //!   the user's, not the library's.
 //! - A poll that can finish a job that adds files (`/conversion/status`,
-//!   `/news/status`) counts as a write.
+//!   `/news/status`) counts as a write **whatever its method**.
+//! - `/plugins/inspect` opens a path on the server that the caller names, so it
+//!   is not a read.
 //!
 //! Per-user *library restrictions* (calibre's `restriction` column) are **not**
 //! enforced; see `users`.
+
+/// `GET` routes that share a pattern with a write method and are nonetheless pure
+/// reads (each handler was read for this). The ones whose `GET` wrote
+/// (`/conversion/status`, `/news/status`) are in [`WRITE_ROUTES`] instead.
+pub const DUAL_METHOD_GET_IS_READ: &[&str] = &[
+    "/ajax/session-data",
+    "/email-account",
+    "/library-folders/{library_id}",
+    "/naming/{library_id}",
+    "/duplicates/manual-groups/{library_id}",
+    "/tweak/file/{session_id}/{*name}",
+    "/tweak/toc/{session_id}",
+    "/login",
+    "/prepare-library/{library_id}",
+];
 
 /// `(method, route pattern)` for the non-`GET` routes a read-only user may call.
 pub const READ_ROUTES: &[(&str, &str)] = &[
@@ -41,7 +76,6 @@ pub const READ_ROUTES: &[(&str, &str)] = &[
     ("POST", "/mapper/preview"),
     ("POST", "/mapper/preview/{library_id}"),
     ("POST", "/metadata/search"),
-    ("POST", "/plugins/inspect"),
     ("POST", "/naming-preview/{library_id}"),
     ("POST", "/template-tester/evaluate-bulk/{library_id}"),
     ("POST", "/template-tester/evaluate/{book_id}/{library_id}"),
@@ -50,9 +84,12 @@ pub const READ_ROUTES: &[(&str, &str)] = &[
     ("POST", "/reader-profiles/save"),
 ];
 
-/// `(method, route pattern)` for every other non-`GET` route: they change the
+/// `(method, route pattern)` for every other non-`GET` route (and the `GET`s that write): they change the
 /// library, the server's configuration, or start work that does.
 pub const WRITE_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/conversion/status/{job_id}"),
+    ("GET", "/news/status/{job_id}"),
+    ("POST", "/plugins/inspect"),
     ("POST", "/vl/set/{name}"),
     ("POST", "/vl/delete/{name}"),
     ("POST", "/saved-search/set/{name}"),
@@ -181,10 +218,18 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
 /// Whether a read-only user may make this request.
 pub fn allowed_for_read_only(method: &axum::http::Method, path: &str) -> bool {
     use axum::http::Method;
-    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+    // axum answers HEAD with the GET handler, side effects and all.
+    let name = if *method == Method::HEAD || *method == Method::OPTIONS { "GET" } else { method.as_str() };
+    let matches = |list: &[(&str, &str)]| list.iter().any(|(m, pattern)| *m == name && pattern_matches(pattern, path));
+    if matches(WRITE_ROUTES) {
+        return false;
+    }
+    if matches(READ_ROUTES) {
         return true;
     }
-    READ_ROUTES.iter().any(|(m, pattern)| *m == method.as_str() && pattern_matches(pattern, path))
+    // Everything else that is a GET is a read: the registered GET routes (the tripwire
+    // proves none of them also write) and the static UI.
+    name == "GET"
 }
 
 #[cfg(test)]
@@ -192,36 +237,134 @@ mod tests {
     use super::*;
     use axum::http::Method;
 
-    /// Every `(METHOD, path)` for a non-`GET` route registered in `lib.rs`.
-    fn registered_unsafe_routes() -> Vec<(String, String)> {
-        let src = include_str!("lib.rs");
-        let route = regex::Regex::new(r#"\.route\("([^"]+)",\s*(.*)\)\);?\s*$"#).unwrap();
-        let mut out = Vec::new();
-        for line in src.lines() {
-            let Some(caps) = route.captures(line) else { continue };
-            for method in ["post", "put", "delete", "patch"] {
-                let call = regex::Regex::new(&format!(r"(^|\.){method}\(")).unwrap();
-                if call.is_match(&caps[2]) {
-                    out.push((method.to_ascii_uppercase(), caps[1].to_string()));
+    /// Merges the router is allowed to make: routers whose routes are registered with
+    /// `.route(` in this same file, and so are seen by the parser.
+    const KNOWN_MERGES: &[&str] = &["mathjax_routes", "login_routes"];
+
+    /// The body of the balanced `(...)` starting at `open` (an index of `(`).
+    fn balanced(src: &str, open: usize) -> &str {
+        let bytes = src.as_bytes();
+        let (mut depth, mut in_str, mut i) = (0i32, false, open);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if in_str => i += 1,
+                b'"' => in_str = !in_str,
+                b'(' if !in_str => depth += 1,
+                b')' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[open + 1..i];
+                    }
                 }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unbalanced parentheses in lib.rs");
+    }
+
+    /// Every `(METHOD, pattern)` registered by `router()` in `lib.rs`, and the
+    /// problems the parser cannot account for.
+    fn registered_routes() -> (Vec<(String, String)>, Vec<String>) {
+        let full = include_str!("lib.rs");
+        let start = full.find("pub fn router(").expect("router() in lib.rs");
+        let src = &full[start..];
+        // Stop at the end of the function: the next top-level item.
+        let end = src.find("\n}\n").map(|i| i + 3).unwrap_or(src.len());
+        let src = &src[..end];
+        // Without comments, so a commented-out route is not a route.
+        let src: String = src.lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        let src = src.as_str();
+
+        let mut problems = Vec::new();
+        for banned in ["route_service", ".nest(", ".nest_service(", ".any(", ".on("] {
+            if src.contains(banned) {
+                problems.push(format!("router() uses `{banned}`, which the route tripwire cannot see through"));
             }
         }
-        out
+        let merge = regex::Regex::new(r"\.merge\(\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        for caps in merge.captures_iter(src) {
+            if !KNOWN_MERGES.contains(&&caps[1]) {
+                problems.push(format!("router() merges `{}`, whose routes the tripwire has not seen", &caps[1]));
+            }
+        }
+        let methods = regex::Regex::new(r"(^|[^:A-Za-z0-9_])(get|post|put|delete|patch|head|options|trace|any|on)\(").unwrap();
+        let first_string = regex::Regex::new(r#"^\s*"([^"]+)""#).unwrap();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(i) = src[at..].find(".route(") {
+            let open = at + i + ".route".len();
+            let args = balanced(src, open);
+            at = open + 1;
+            let Some(caps) = first_string.captures(args) else {
+                problems.push(format!("a .route( whose first argument is not a string literal: {args:.60}"));
+                continue;
+            };
+            let pattern = caps[1].to_string();
+            let rest = &args[caps.get(0).unwrap().end()..];
+            let mut found = Vec::new();
+            for m in methods.captures_iter(rest) {
+                found.push(m[2].to_string());
+            }
+            if found.is_empty() {
+                problems.push(format!("{pattern}: no method handler found"));
+            }
+            for m in found {
+                out.push((m.to_ascii_uppercase(), pattern.clone()));
+            }
+        }
+        (out, problems)
     }
 
     #[test]
-    fn every_unsafe_route_is_classified() {
-        let registered = registered_unsafe_routes();
-        assert!(registered.len() > 50, "the route parser found only {} routes: did router() change shape?", registered.len());
+    fn every_route_is_classified() {
+        let (registered, problems) = registered_routes();
+        assert!(problems.is_empty(), "the router uses constructs the read-only tripwire cannot check: {problems:?}");
+        assert!(registered.len() > 150, "the route parser found only {} routes: did router() change shape?", registered.len());
         let classified: Vec<(String, String)> = READ_ROUTES.iter().chain(WRITE_ROUTES).map(|(m, p)| (m.to_string(), p.to_string())).collect();
-        let unclassified: Vec<_> = registered.iter().filter(|r| !classified.contains(r)).collect();
+
+        // Anything but a plain GET must be classified.
+        let unclassified: Vec<_> = registered.iter().filter(|(m, _)| m != "GET").filter(|r| !classified.contains(r)).collect();
         assert!(
             unclassified.is_empty(),
             "these routes change state (or might) but are in neither READ_ROUTES nor WRITE_ROUTES in route_access.rs; \
              decide whether a read-only user may call them: {unclassified:?}"
         );
+
+        // A pattern with a GET *and* another method: the GET must be a decided one.
+        let dual: Vec<_> = registered.iter().filter(|(m, p)| m == "GET" && registered.iter().any(|(m2, p2)| m2 != "GET" && p2 == p)).collect();
+        let undecided: Vec<_> = dual.iter().filter(|(m, p)| !(DUAL_METHOD_GET_IS_READ.contains(&p.as_str()) || WRITE_ROUTES.contains(&(m.as_str(), p.as_str())))).map(|(_, p)| p).collect();
+        assert!(
+            undecided.is_empty(),
+            "these patterns have a GET handler beside a write method; a GET is allowed for read-only users unless it is listed in WRITE_ROUTES \
+             (or proven a pure read in DUAL_METHOD_GET_IS_READ): {undecided:?}"
+        );
+
+        // No stale entries.
         let stale: Vec<_> = classified.iter().filter(|c| !registered.contains(c)).collect();
         assert!(stale.is_empty(), "route_access.rs lists routes that router() no longer registers: {stale:?}");
+        let stale_dual: Vec<_> = DUAL_METHOD_GET_IS_READ.iter().filter(|p| !registered.iter().any(|(_, q)| q == *p)).collect();
+        assert!(stale_dual.is_empty(), "stale DUAL_METHOD_GET_IS_READ: {stale_dual:?}");
+    }
+
+    #[test]
+    fn the_known_write_handlers_are_not_reachable_by_get() {
+        let (registered, _) = registered_routes();
+        for pattern in ["/cdb/cmd/{which}/{version}", "/conversion/start/{book_id}"] {
+            assert!(!registered.contains(&("GET".to_string(), pattern.to_string())), "{pattern} must be POST only");
+        }
+    }
+
+    #[test]
+    fn the_parser_sees_across_lines_and_through_other_shapes() {
+        // The parser itself, on text shaped like the cases a naive line scan misses.
+        let src = "x.route(\n  \"/a/{id}\",\n  get(h::one)\n    .post(h::two),\n)";
+        let open = src.find(".route(").unwrap() + ".route".len();
+        let args = balanced(src, open);
+        assert!(args.contains("\"/a/{id}\"") && args.contains(".post(h::two)"));
+        let methods = regex::Regex::new(r"(^|[^:A-Za-z0-9_])(get|post|put|delete|patch|head|options|trace|any|on)\(").unwrap();
+        let found: Vec<_> = methods.captures_iter(args).map(|m| m[2].to_string()).collect();
+        assert_eq!(found, ["get", "post"], "a handler path like `h::one` is not a method call");
     }
 
     #[test]
@@ -251,6 +394,15 @@ mod tests {
         assert!(!allowed_for_read_only(&Method::POST, "/trash/empty/default"));
         assert!(!allowed_for_read_only(&Method::PUT, "/naming/default"));
         assert!(!allowed_for_read_only(&Method::DELETE, "/metadata/search"), "the method matters, not just the path");
+        // A GET handler that writes is a write, and so is its HEAD.
+        for m in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
+            assert!(!allowed_for_read_only(&m, "/conversion/status/7"), "{m}");
+            assert!(!allowed_for_read_only(&m, "/news/status/7"), "{m}");
+        }
+        assert!(!allowed_for_read_only(&Method::POST, "/cdb/cmd/list/0"));
+        assert!(!allowed_for_read_only(&Method::POST, "/plugins/inspect"), "it opens a server path the caller names");
+        assert!(allowed_for_read_only(&Method::HEAD, "/ajax/books"));
+        assert!(allowed_for_read_only(&Method::GET, "/some/static/asset.js"));
         // An unknown route is a write until someone says otherwise.
         assert!(!allowed_for_read_only(&Method::POST, "/some/new/route"));
     }

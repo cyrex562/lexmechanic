@@ -190,6 +190,19 @@ mod tests {
     }
 
     #[test]
+    fn a_name_after_double_dash_is_a_name_and_one_with_a_leading_hyphen_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().to_str().unwrap();
+        // The form the desktop app uses: options, then `--`, then the names.
+        run_args(&["add", "--library", lib, "--", "carol"], vec!["hunter2"]).unwrap();
+        assert_eq!(run_args(&["readonly", "--library", lib, "--", "carol", "set"], vec![]).unwrap().trim(), "read-only");
+        // A hyphen-led name is rejected as a name, never taken as an option.
+        let err = run_args(&["add", "--library", lib, "--", "--readonly"], vec!["hunter2"]).unwrap_err().to_string();
+        assert!(err.contains("hyphen"), "{err}");
+        assert_eq!(run_args(&["list", "--library", lib], vec![]).unwrap(), "carol\tread-only\n");
+    }
+
+    #[test]
     fn the_password_is_never_an_argument() {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().to_str().unwrap();

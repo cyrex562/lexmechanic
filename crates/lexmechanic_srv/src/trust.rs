@@ -10,24 +10,33 @@
 //!
 //! # The rule
 //!
-//! A request is **local owner** traffic -- allowed without a login when
-//! `--local-owner` is set, which only the desktop app does -- only if all of:
+//! A request is **local owner** traffic -- allowed without a login -- only if
+//! the server was started with `--local-owner` **and** a per-launch secret in
+//! `LEXMECHANIC_OWNER_SECRET` (only the desktop app does either), and all of:
 //!
 //! 1. its TCP peer is a loopback address;
-//! 2. its `Host` names a loopback address (`127.0.0.1`, `[::1]`, `localhost`);
-//! 3. it carries no forwarding header (`X-Forwarded-*`, `Forwarded`,
-//!    `X-Real-IP`): a reverse proxy that forgot to rewrite `Host` still gives
-//!    itself away.
+//! 2. it carries no forwarding header (`X-Forwarded-*`, `Forwarded`,
+//!    `X-Real-IP`);
+//! 3. it presents the secret: the window with an `HttpOnly` cookie it was given
+//!    by `/owner-login?token=...` (a one-time URL the app opens it at), the
+//!    app's own HTTP client with the `X-Lexmechanic-Owner` header.
+//!
+//! The owner is **not inferred from `Host` or the peer address**. Both can be
+//! made to look local: a web page in the owner's browser can rebind its own name
+//! to 127.0.0.1, and a proxy in TCP-passthrough mode forwards a loopback `Host`.
+//! A cookie cannot be: it is scoped to the exact origin the app's window was
+//! sent to, and a rebound page is another origin.
 //!
 //! Anything else -- a trusted `Host`, a forwarded request, a peer on the LAN, a
-//! request with no `Host` at all -- must authenticate, however it got here.
-//! `X-Forwarded-*` are *believed* (for the ban key, the `Secure` cookie, logs)
-//! only when the peer is a trusted proxy, so a LAN client cannot pick the IP
-//! it is banned under.
+//! loopback request without the secret -- must authenticate, however it got
+//! here. `X-Forwarded-*` are *believed* (for the ban key, the `Secure` cookie,
+//! logs) only when the peer is a trusted proxy, so a LAN client cannot pick the
+//! IP it is banned under.
 
 use std::net::IpAddr;
 
-use axum::http::{header, HeaderMap};
+use axum::http::HeaderMap;
+use sha2::{Digest, Sha256};
 
 use crate::guard::{effective_listen_on, is_loopback_listen};
 use crate::opts::ServerOptions;
@@ -95,8 +104,9 @@ pub struct Client {
     pub via_trusted_proxy: bool,
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|v| v.to_str().ok())
+/// The value of the last header named `name` (a request can repeat one).
+fn last_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get_all(name).iter().next_back().and_then(|v| v.to_str().ok())
 }
 
 /// See [`Client`]. `peer` is the TCP peer address.
@@ -107,18 +117,20 @@ pub fn client_info(opts: &ServerOptions, peer: IpAddr, headers: &HeaderMap) -> C
     }
     // The *last* hop is the one our own proxy appended; earlier entries are
     // whatever the client claimed.
-    let ip = header_str(headers, "x-forwarded-for")
+    // A proxy may add its own header instead of appending to one: the last
+    // header's last entry is the hop our proxy wrote.
+    let ip = last_header_value(headers, "x-forwarded-for")
         .and_then(|v| v.rsplit(',').next())
         .and_then(|hop| hop.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok())
         .map(canonical_ip)
         .unwrap_or(peer);
-    let https = header_str(headers, "x-forwarded-proto").and_then(|v| v.rsplit(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
+    let https = last_header_value(headers, "x-forwarded-proto").and_then(|v| v.rsplit(',').next()).is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
     Client { ip, https, via_trusted_proxy: true }
 }
 
 /// An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, which a dual-stack listener
 /// reports) as the IPv4 address it stands for.
-fn canonical_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
@@ -126,25 +138,63 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 }
 
 /// A header only a proxy adds.
-fn has_forwarding_header(headers: &HeaderMap) -> bool {
+pub(crate) fn has_forwarding_header(headers: &HeaderMap) -> bool {
     ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
 }
 
-/// The three-part rule in this module's doc. Only meaningful with
-/// `--local-owner`; the caller checks that.
-pub fn is_local_owner(peer: IpAddr, headers: &HeaderMap) -> bool {
+/// The header the app's own HTTP client presents the owner secret in.
+pub const OWNER_HEADER: &str = "x-lexmechanic-owner";
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Equality that takes the same time wherever the strings differ: both are
+/// hashed to a fixed length, then compared without an early exit.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
+}
+
+/// The name of the owner cookie. Per port: cookies are not isolated by port, and
+/// the app's server moves between launches.
+pub fn owner_cookie_name(opts: &ServerOptions) -> String {
+    format!("lm_owner_{}", opts.port)
+}
+
+/// What the owner cookie holds: a digest of the secret, not the secret.
+pub fn owner_cookie_value(secret: &crate::opts::OwnerSecret) -> String {
+    sha256_hex(&format!("lexmechanic-owner-cookie:{}", secret.0))
+}
+
+/// The server is willing to recognize an owner at all.
+pub fn owner_enabled(opts: &ServerOptions) -> bool {
+    opts.local_owner && opts.owner_secret.is_some()
+}
+
+/// Whether `token` (from `/owner-login`) is the secret.
+pub fn is_owner_token(opts: &ServerOptions, token: &str) -> bool {
+    opts.owner_secret.as_ref().is_some_and(|s| owner_enabled(opts) && ct_eq(&s.0, token))
+}
+
+/// The rule in this module's doc.
+pub fn is_local_owner(opts: &ServerOptions, peer: IpAddr, headers: &HeaderMap) -> bool {
+    let Some(secret) = opts.owner_secret.as_ref().filter(|_| opts.local_owner) else {
+        return false;
+    };
     if !canonical_ip(peer).is_loopback() || has_forwarding_header(headers) {
         return false;
     }
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    crate::guard::is_loopback_authority(host)
+    if last_header_value(headers, OWNER_HEADER).is_some_and(|v| ct_eq(&secret.0, v)) {
+        return true;
+    }
+    crate::session_auth::cookie_value(headers, &owner_cookie_name(opts)).is_some_and(|v| ct_eq(&owner_cookie_value(secret), v))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header;
 
     fn opts_with(hosts: &[&str], proxies: &[&str]) -> ServerOptions {
         ServerOptions { trusted_host: hosts.iter().map(|s| s.to_string()).collect(), trusted_proxy: proxies.iter().map(|s| s.to_string()).collect(), ..ServerOptions::default() }
@@ -191,21 +241,71 @@ mod tests {
         assert_eq!(c.ip, ip("127.0.0.1"));
     }
 
+    fn owner_opts() -> ServerOptions {
+        ServerOptions { local_owner: true, owner_secret: crate::opts::OwnerSecret::new("s".repeat(64)), port: 8080, ..ServerOptions::default() }
+    }
+
+    fn cookie_for(o: &ServerOptions) -> String {
+        format!("{}={}", owner_cookie_name(o), owner_cookie_value(o.owner_secret.as_ref().unwrap()))
+    }
+
     #[test]
-    fn local_owner_needs_a_loopback_peer_a_loopback_host_and_no_proxy_headers() {
-        let local = headers(&[("host", "127.0.0.1:8080")]);
-        assert!(is_local_owner(ip("127.0.0.1"), &local));
-        assert!(is_local_owner(ip("::1"), &headers(&[("host", "localhost:8080")])));
-        assert!(is_local_owner(ip("::ffff:127.0.0.1"), &local));
-        // A remote name, even from loopback (this is tailscale serve).
-        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "box.tailnet.ts.net")])));
-        // A proxy that did not rewrite Host still sets forwarding headers.
-        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "127.0.0.1:8080"), ("x-forwarded-for", "100.64.0.7")])));
-        assert!(!is_local_owner(ip("127.0.0.1"), &headers(&[("host", "127.0.0.1:8080"), ("forwarded", "for=1.2.3.4")])));
-        // Someone on the LAN who names loopback in Host is still on the LAN.
-        assert!(!is_local_owner(ip("192.168.1.9"), &local));
-        // No Host at all is not "the desktop window".
-        assert!(!is_local_owner(ip("127.0.0.1"), &HeaderMap::new()));
+    fn local_owner_needs_the_secret_a_loopback_peer_and_no_proxy_headers() {
+        let o = owner_opts();
+        let with_cookie = headers(&[("host", "127.0.0.1:8080"), ("cookie", &cookie_for(&o))]);
+        assert!(is_local_owner(&o, ip("127.0.0.1"), &with_cookie));
+        assert!(is_local_owner(&o, ip("::ffff:127.0.0.1"), &with_cookie));
+        let with_header = headers(&[(OWNER_HEADER, &"s".repeat(64))]);
+        assert!(is_local_owner(&o, ip("::1"), &with_header), "the app's own client");
+        // Looking local is not enough: no secret, no owner, whatever Host says (DNS rebinding).
+        for host in ["127.0.0.1:8080", "localhost:8080", "127.attacker.example:8080", "box.tailnet.ts.net"] {
+            assert!(!is_local_owner(&o, ip("127.0.0.1"), &headers(&[("host", host)])), "{host}");
+        }
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &HeaderMap::new()));
+        // A wrong secret, in either place.
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &headers(&[(OWNER_HEADER, "nope")])));
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &headers(&[("cookie", "lm_owner_8080=nope")])));
+        // The cookie belongs to this port.
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &headers(&[("cookie", &cookie_for(&o).replace("8080", "9090"))])));
+        // The secret through a proxy is still a proxied request.
+        let mut proxied = with_cookie.clone();
+        proxied.insert("x-forwarded-for", "100.64.0.7".parse().unwrap());
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &proxied));
+        // Not from this machine.
+        assert!(!is_local_owner(&o, ip("192.168.1.9"), &with_cookie));
+    }
+
+    #[test]
+    fn there_is_no_owner_without_the_flag_and_the_secret() {
+        let mut o = owner_opts();
+        let h = headers(&[("cookie", &cookie_for(&o))]);
+        o.local_owner = false;
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &h));
+        let mut o = owner_opts();
+        o.owner_secret = None;
+        assert!(!is_local_owner(&o, ip("127.0.0.1"), &h));
+        assert!(!is_owner_token(&o, "anything"));
+        assert!(is_owner_token(&owner_opts(), &"s".repeat(64)));
+        assert!(!is_owner_token(&owner_opts(), &"t".repeat(64)));
+        assert!(crate::opts::OwnerSecret::new("short".into()).is_none(), "a weak secret is not accepted");
+    }
+
+    #[test]
+    fn the_last_forwarded_header_wins_when_a_proxy_repeats_it() {
+        let o = opts_with(&["box.ts.net"], &[]);
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "9.9.9.9".parse().unwrap());
+        h.append("x-forwarded-for", "100.64.0.7".parse().unwrap());
+        h.append("x-forwarded-proto", "http".parse().unwrap());
+        h.append("x-forwarded-proto", "https".parse().unwrap());
+        let c = client_info(&o, ip("127.0.0.1"), &h);
+        assert_eq!(c.ip, ip("100.64.0.7"));
+        assert!(c.https);
+    }
+
+    #[test]
+    fn the_secret_never_prints() {
+        assert!(!format!("{:?}", owner_opts()).contains(&"s".repeat(8)));
     }
 
     #[test]

@@ -17,10 +17,11 @@
 //! # Who must log in
 //!
 //! Everyone, except the **local owner** when `--local-owner` is on (the desktop
-//! app): a request from this machine that names a loopback address and carries
-//! no proxy header. A request that arrived through a trusted proxy from
-//! loopback -- `tailscale serve` -- names the public host and is *not* the
-//! local owner. See [`crate::trust`] for the whole rule.
+//! app): a request from this machine that carries the per-launch owner secret.
+//! A request that arrived through a trusted proxy from loopback --
+//! `tailscale serve` -- has no secret and is *not* the local owner, and neither
+//! is a web page that rebound its name to 127.0.0.1. See [`crate::trust`] for
+//! the whole rule.
 //!
 //! # Not ported
 //!
@@ -89,35 +90,124 @@ impl BanList {
         let fail_count = items.shift_remove(key).map(|(_, c)| c).unwrap_or(0);
         let now = Instant::now();
         items.insert(key.to_string(), (now, fail_count + 1));
-        let mut remove = Vec::new();
-        for (old_key, (previous_fail, _)) in items.iter().rev() {
-            if now.duration_since(*previous_fail) > self.interval {
-                remove.push(old_key.clone());
+        // Oldest first: entries are kept in order of their last failure, so the
+        // expired ones are all at the front. (Upstream walks from the newest, which
+        // stops at once and never removes anything.)
+        while let Some((_, &(previous_fail, _))) = items.first() {
+            if now.duration_since(previous_fail) > self.interval {
+                items.shift_remove_index(0);
             } else {
                 break;
             }
         }
-        for r in remove {
-            items.shift_remove(&r);
+        // And a ceiling, so a flood of distinct addresses cannot grow it without end.
+        while items.len() > MAX_BAN_ENTRIES {
+            items.shift_remove_index(0);
         }
+    }
+
+    /// Forgets `key`'s failures: it just proved a real credential.
+    pub fn clear(&self, key: &str) {
+        if let Some(items) = &self.items {
+            items.lock().unwrap().shift_remove(key);
+        }
+    }
+
+    /// How many addresses are being tracked.
+    pub fn len(&self) -> usize {
+        self.items.as_ref().map(|i| i.lock().unwrap().len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
-/// Port of the Basic-auth-relevant slice of `AuthController`.
+/// The most addresses the ban list remembers.
+const MAX_BAN_ENTRIES: usize = 10_000;
+
+/// Port of the Basic-auth-relevant slice of `AuthController`, plus the pieces
+/// that make password checks safe to expose: a ceiling on concurrent argon2 runs
+/// and a short memory of credentials that just verified.
 pub struct AuthGate {
     pub users: UserManager,
     pub realm: String,
     pub ban_list: BanList,
+    /// argon2 uses ~19 MiB and tens of milliseconds a run: an unbounded flood of
+    /// logins would exhaust memory and every core before the ban list reacted.
+    verify_permits: tokio::sync::Semaphore,
+    /// SHA-256 of `user NUL password` for credentials that verified in the last
+    /// [`VERIFIED_TTL`]. An OPDS client sends Basic on every request, and a page of
+    /// covers is dozens of them; each must not cost an argon2 run and a ban-list entry.
+    verified: Mutex<std::collections::HashMap<[u8; 32], Instant>>,
 }
+
+/// How long a verified Basic credential is remembered. A password changed by
+/// another process (the `users` command) can keep working this long.
+const VERIFIED_TTL: Duration = Duration::from_secs(30);
+const VERIFIED_MAX: usize = 256;
+/// Concurrent password verifications.
+pub const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 impl AuthGate {
     pub fn new(users: UserManager, realm: String, ban_for_minutes: i64, ban_after: i64) -> AuthGate {
-        AuthGate { users, realm, ban_list: BanList::new(ban_for_minutes, ban_after) }
+        AuthGate {
+            users,
+            realm,
+            ban_list: BanList::new(ban_for_minutes, ban_after),
+            verify_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFICATIONS),
+            verified: Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
-    /// Port of `check`.
-    fn check(&self, username: &str, password: &str) -> bool {
-        !password.is_empty() && self.users.verify(username, password)
+    fn credential_key(username: &str, password: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(username.as_bytes());
+        h.update([0]);
+        h.update(password.as_bytes());
+        h.finalize().into()
+    }
+
+    /// Forgets every remembered credential (a password just changed here).
+    pub fn forget_verified(&self) {
+        self.verified.lock().unwrap().clear();
+    }
+
+    /// Port of `check`, for a client at `ban_key`.
+    ///
+    /// The attempt is counted toward the ban **before** the (slow) check runs and
+    /// cleared if it succeeds, so a burst of parallel guesses cannot all be in
+    /// flight before the first failure is recorded. At most
+    /// [`MAX_CONCURRENT_VERIFICATIONS`] checks run at once.
+    pub async fn check(self: &std::sync::Arc<Self>, ban_key: &str, username: &str, password: &str) -> bool {
+        if password.is_empty() {
+            self.ban_list.failed(ban_key);
+            return false;
+        }
+        let key = Self::credential_key(username, password);
+        {
+            let mut verified = self.verified.lock().unwrap();
+            verified.retain(|_, at| at.elapsed() < VERIFIED_TTL);
+            if verified.contains_key(&key) {
+                return true;
+            }
+        }
+        self.ban_list.failed(ban_key);
+        let Ok(_permit) = self.verify_permits.acquire().await else { return false };
+        let gate = self.clone();
+        let (user, pw) = (username.to_string(), password.to_string());
+        // argon2 is slow on purpose: off the async workers.
+        let ok = tokio::task::spawn_blocking(move || gate.users.verify(&user, &pw)).await.unwrap_or(false);
+        if ok {
+            self.ban_list.clear(ban_key);
+            let mut verified = self.verified.lock().unwrap();
+            if verified.len() >= VERIFIED_MAX {
+                verified.clear();
+            }
+            verified.insert(key, Instant::now());
+        }
+        ok
     }
 }
 
@@ -146,7 +236,7 @@ pub async fn require_auth(State(state): State<AppState>, ConnectInfo(addr): Conn
     };
     // The desktop window. See `trust` for why this is a rule about the *name*
     // the request used, not about the peer being loopback.
-    if state.opts.local_owner && trust::is_local_owner(addr.ip(), req.headers()) {
+    if trust::is_local_owner(&state.opts, addr.ip(), req.headers()) {
         return next.run(req).await;
     }
     let client = trust::client_info(&state.opts, addr.ip(), req.headers());
@@ -156,20 +246,14 @@ pub async fn require_auth(State(state): State<AppState>, ConnectInfo(addr): Conn
     }
 
     // 1. A login session.
-    let mut user = session_auth::cookie_token(req.headers()).and_then(|token| gate.users.session_user(token));
+    let mut user = session_auth::cookie_token(req.headers(), client.https, state.opts.port).and_then(|token| gate.users.session_user(token));
 
     // 2. HTTP Basic. A wrong password counts toward the ban; a header of another
     //    scheme (or none) simply means "not authenticated by this route".
     if user.is_none() {
         if let Some((username, password)) = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(basic_credentials) {
-            let g = gate.clone();
-            let name = username.clone();
-            // argon2 is slow on purpose: keep it off the async workers.
-            let ok = tokio::task::spawn_blocking(move || g.check(&name, &password)).await.unwrap_or(false);
-            if ok {
+            if gate.check(&ban_key, &username, &password).await {
                 user = Some(username);
-            } else {
-                gate.ban_list.failed(&ban_key);
             }
         }
     }
@@ -369,5 +453,74 @@ mod tests {
         bl.failed("1.2.3.4");
         bl.failed("1.2.3.4");
         assert!(!bl.is_banned("1.2.3.4"));
+    }
+
+    #[test]
+    fn expired_ban_entries_are_pruned_from_the_oldest_side() {
+        let mut bl = BanList::new(1, 5);
+        bl.interval = Duration::from_millis(30);
+        bl.failed("old-1");
+        bl.failed("old-2");
+        std::thread::sleep(Duration::from_millis(60));
+        bl.failed("new");
+        assert_eq!(bl.len(), 1, "the expired entries are gone once something newer is recorded");
+        assert!(!bl.is_banned("old-1"));
+    }
+
+    #[test]
+    fn the_ban_list_has_a_ceiling_and_forgets_on_success() {
+        let bl = BanList::new(10, 5);
+        for i in 0..(MAX_BAN_ENTRIES + 50) {
+            bl.failed(&format!("10.0.{}.{}", i / 250, i % 250));
+        }
+        assert_eq!(bl.len(), MAX_BAN_ENTRIES);
+        bl.failed("9.9.9.9");
+        bl.clear("9.9.9.9");
+        assert!(!bl.items.as_ref().unwrap().lock().unwrap().contains_key("9.9.9.9"));
+    }
+
+    fn gate() -> (tempfile::TempDir, std::sync::Arc<AuthGate>) {
+        let dir = tempfile::tempdir().unwrap();
+        let users = crate::users::UserManager::new(&dir.path().join("u.sqlite")).unwrap();
+        users.add_user("alice", "hunter2", false).unwrap();
+        (dir, std::sync::Arc::new(AuthGate::new(users, "x".into(), 10, 3)))
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_parallel_guesses_is_counted_before_any_of_them_is_checked() {
+        let (_d, gate) = gate();
+        // Counting happens up front, so the ban is in force even though every check is
+        // still queued behind the verification limit.
+        let tasks: Vec<_> = (0..12).map(|i| {
+            let g = gate.clone();
+            tokio::spawn(async move { g.check("6.6.6.6", "alice", &format!("wrong-{i}")).await })
+        }).collect();
+        for t in tasks {
+            assert!(!t.await.unwrap());
+        }
+        assert!(gate.ban_list.is_banned("6.6.6.6"));
+        assert!(gate.verify_permits.available_permits() == MAX_CONCURRENT_VERIFICATIONS, "permits are returned");
+    }
+
+    #[tokio::test]
+    async fn a_success_clears_the_count_and_is_remembered_briefly() {
+        let (_d, gate) = gate();
+        assert!(!gate.check("7.7.7.7", "alice", "nope").await);
+        assert!(gate.check("7.7.7.7", "alice", "hunter2").await);
+        assert!(!gate.ban_list.items.as_ref().unwrap().lock().unwrap().contains_key("7.7.7.7"));
+        // A repeat of the same credential (an OPDS client on every request) costs nothing and counts nothing.
+        for _ in 0..10 {
+            assert!(gate.check("7.7.7.7", "alice", "hunter2").await);
+        }
+        assert_eq!(gate.ban_list.len(), 0);
+        gate.forget_verified();
+        assert!(gate.verified.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_password_counts_as_a_failure() {
+        let (_d, gate) = gate();
+        assert!(!gate.check("8.8.8.8", "alice", "").await);
+        assert_eq!(gate.ban_list.len(), 1);
     }
 }

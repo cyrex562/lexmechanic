@@ -198,9 +198,12 @@ pub struct UsersTool {
 }
 
 impl UsersTool {
-    fn run(&self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    /// `users <sub> <flags> --userdb <db> -- <positionals>`. The `--` keeps a user name
+    /// that begins with a hyphen from being read as an option (the server also refuses
+    /// such names, but a list of existing users can come from an older database).
+    fn run(&self, sub: &str, flags: &[&str], positionals: &[&str], stdin: Option<&str>) -> Result<String, String> {
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("users").args(args).arg("--userdb").arg(&self.userdb).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("users").arg(sub).args(flags).arg("--userdb").arg(&self.userdb).arg("--").args(positionals).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         no_console_window(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("could not run {}: {e}", self.bin.display()))?;
@@ -223,29 +226,26 @@ impl UsersTool {
         if !self.userdb.exists() {
             return Ok(Vec::new());
         }
-        parse_user_list(&self.run(&["list", "--json"], None)?)
+        parse_user_list(&self.run("list", &["--json"], &[], None)?)
     }
 
     pub fn add(&self, name: &str, password: &str, readonly: bool) -> Result<(), String> {
         check_password_text(password)?;
-        let mut args = vec!["add", name];
-        if readonly {
-            args.push("--readonly");
-        }
-        self.run(&args, Some(password)).map(drop)
+        let flags: &[&str] = if readonly { &["--readonly"] } else { &[] };
+        self.run("add", flags, &[name], Some(password)).map(drop)
     }
 
     pub fn remove(&self, name: &str) -> Result<(), String> {
-        self.run(&["remove", name], None).map(drop)
+        self.run("remove", &[], &[name], None).map(drop)
     }
 
     pub fn set_password(&self, name: &str, password: &str) -> Result<(), String> {
         check_password_text(password)?;
-        self.run(&["passwd", name], Some(password)).map(drop)
+        self.run("passwd", &[], &[name], Some(password)).map(drop)
     }
 
     pub fn set_readonly(&self, name: &str, readonly: bool) -> Result<(), String> {
-        self.run(&["readonly", name, if readonly { "set" } else { "reset" }], None).map(drop)
+        self.run("readonly", &[], &[name, if readonly { "set" } else { "reset" }], None).map(drop)
     }
 }
 

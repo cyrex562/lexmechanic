@@ -24,22 +24,35 @@ use base64::Engine;
 use crate::trust;
 use crate::AppState;
 
-/// The session cookie's name.
-pub const COOKIE_NAME: &str = "lm_session";
+/// The session cookie over HTTPS (reached through a trusted proxy): the `__Host-`
+/// prefix makes a browser refuse to set it from a sibling subdomain or over plain
+/// http, and requires `Secure; Path=/` with no `Domain`.
+pub const SECURE_COOKIE_NAME: &str = "__Host-lm_session";
+
+/// The session cookie's name for a given transport.
+///
+/// Over plain HTTP (the LAN mode) the `__Host-` prefix is not available, and
+/// cookies are not isolated by port: two servers on one machine (the desktop
+/// app's, a headless one) would overwrite each other's `lm_session`. So the
+/// name carries the server's port. It is still sendable by another site on the
+/// same host name and different port; plain HTTP offers no more than that.
+pub fn session_cookie_name(https: bool, port: u16) -> String {
+    if https { SECURE_COOKIE_NAME.to_string() } else { format!("lm_session_{port}") }
+}
 
 /// How long the browser keeps the cookie. The server's own limit is 30 days
 /// *idle*, which is what actually ends a session; this only lets the browser
 /// remember it across restarts.
 const COOKIE_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// The session token in a request's `Cookie` header, if any.
-pub fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+/// The value of the cookie called `name`, if the request has one.
+pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     for value in headers.get_all(header::COOKIE) {
         let Ok(value) = value.to_str() else { continue };
         for pair in value.split(';') {
-            if let Some((name, token)) = pair.trim().split_once('=') {
-                if name == COOKIE_NAME && !token.is_empty() {
-                    return Some(token);
+            if let Some((n, v)) = pair.trim().split_once('=') {
+                if n == name && !v.is_empty() {
+                    return Some(v);
                 }
             }
         }
@@ -47,16 +60,23 @@ pub fn cookie_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
+/// The session token in a request's `Cookie` header, under the name that fits the
+/// transport it arrived on (and only that name: over HTTPS the `__Host-` cookie is
+/// the one that cannot have been planted by a sibling site).
+pub fn cookie_token(headers: &HeaderMap, https: bool, port: u16) -> Option<&str> {
+    cookie_value(headers, &session_cookie_name(https, port))
+}
+
 /// A `Set-Cookie` value for a new session. `Secure` only when the browser
 /// reached us over HTTPS (see [`trust::Client::https`]): a `Secure` cookie on a
 /// plain-http LAN address would never be sent back and login would loop.
-pub fn session_cookie(token: &str, secure: bool) -> String {
-    format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE_SECS}{}", if secure { "; Secure" } else { "" })
+pub fn session_cookie(token: &str, https: bool, port: u16) -> String {
+    format!("{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={COOKIE_MAX_AGE_SECS}{}", session_cookie_name(https, port), if https { "; Secure" } else { "" })
 }
 
 /// A `Set-Cookie` value that removes the cookie.
-pub fn clearing_cookie(secure: bool) -> String {
-    format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}", if secure { "; Secure" } else { "" })
+pub fn clearing_cookie(https: bool, port: u16) -> String {
+    format!("{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}", session_cookie_name(https, port), if https { "; Secure" } else { "" })
 }
 
 /// Where to go after login: `next` if it is a path on this site, else `/`.
@@ -197,12 +217,8 @@ pub async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo
         return failure(&creds, StatusCode::FORBIDDEN, "Too many failed attempts. Try again later.");
     }
 
-    let (username, password) = (creds.username.clone(), creds.password.clone());
-    let verify_gate = gate.clone();
-    // argon2 is deliberately slow: off the async workers.
-    let ok = tokio::task::spawn_blocking(move || verify_gate.users.verify(&username, &password)).await.unwrap_or(false);
-    if !ok {
-        gate.ban_list.failed(&ban_key);
+    // Counts the attempt before checking it, at most a few at a time (see `AuthGate::check`).
+    if !gate.check(&ban_key, &creds.username, &creds.password).await {
         return failure(&creds, StatusCode::UNAUTHORIZED, "Incorrect user name or password.");
     }
 
@@ -213,7 +229,7 @@ pub async fn login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo
     };
     let next = safe_next(&creds.next);
     let mut resp = if creds.json { axum::Json(serde_json::json!({ "ok": true, "next": next })).into_response() } else { see_other(&next) };
-    if let Ok(v) = HeaderValue::from_str(&session_cookie(&token, client.https)) {
+    if let Ok(v) = HeaderValue::from_str(&session_cookie(&token, client.https, state.opts.port)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -225,14 +241,44 @@ pub async fn logout(State(state): State<AppState>, ConnectInfo(peer): ConnectInf
     let Some(gate) = &state.auth else {
         return (StatusCode::NOT_FOUND, "Login is not enabled on this server").into_response();
     };
-    if let Some(token) = cookie_token(&headers) {
+    let https = trust::client_info(&state.opts, peer.ip(), &headers).https;
+    if let Some(token) = cookie_token(&headers, https, state.opts.port) {
         gate.users.delete_session(token);
     }
-    let secure = trust::client_info(&state.opts, peer.ip(), &headers).https;
     let mut resp = see_other("/login");
-    if let Ok(v) = HeaderValue::from_str(&clearing_cookie(secure)) {
+    if let Ok(v) = HeaderValue::from_str(&clearing_cookie(https, state.opts.port)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
+    resp
+}
+
+/// `GET /owner-login?token=<secret>&next=/path`: how the desktop app's window
+/// becomes the machine's owner.
+///
+/// The app opens its window at this URL once per launch, with the secret it
+/// generated and gave the server in the environment. A match sets an `HttpOnly;
+/// SameSite=Strict` cookie scoped to this origin and redirects to `next`. The
+/// token works **once**: a second use (a replayed history entry, a log line)
+/// is refused. Only from loopback and never through a proxy; with login off
+/// there is nothing to become, and it just redirects.
+pub async fn owner_login(State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let next = safe_next(q.get("next").map(String::as_str).unwrap_or("/"));
+    if state.auth.is_none() {
+        return see_other(&next);
+    }
+    let from_here = trust::canonical_ip(peer.ip()).is_loopback() && !trust::has_forwarding_header(&headers);
+    let presented = q.get("token").map(String::as_str).unwrap_or("");
+    let ok = from_here && trust::is_owner_token(&state.opts, presented) && state.opts.owner_secret.as_ref().is_some_and(|s| s.claim());
+    if !ok {
+        return (StatusCode::FORBIDDEN, "Not the owner").into_response();
+    }
+    let secret = state.opts.owner_secret.as_ref().expect("checked above");
+    let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", trust::owner_cookie_name(&state.opts), trust::owner_cookie_value(secret));
+    let mut resp = see_other(&next);
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -270,24 +316,30 @@ mod tests {
 
     #[test]
     fn the_cookie_has_the_flags_that_matter() {
-        let plain = session_cookie("tok", false);
-        assert!(plain.starts_with("lm_session=tok;"));
+        let plain = session_cookie("tok", false, 8080);
+        assert!(plain.starts_with("lm_session_8080=tok;"));
         for flag in ["HttpOnly", "SameSite=Strict", "Path=/"] {
             assert!(plain.contains(flag), "{plain}");
         }
         assert!(!plain.contains("Secure"));
-        assert!(session_cookie("tok", true).contains("; Secure"));
-        assert!(clearing_cookie(false).contains("Max-Age=0"));
+        let secure = session_cookie("tok", true, 8080);
+        assert!(secure.starts_with("__Host-lm_session=tok;") && secure.contains("; Secure") && secure.contains("Path=/") && !secure.contains("Domain"));
+        assert!(clearing_cookie(false, 8080).contains("Max-Age=0"));
     }
 
     #[test]
-    fn the_token_is_found_among_other_cookies() {
+    fn the_token_is_found_among_other_cookies_under_the_name_for_its_transport() {
         let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, "theme=dark; lm_session=abc123; other=1".parse().unwrap());
-        assert_eq!(cookie_token(&h), Some("abc123"));
-        h.insert(header::COOKIE, "lm_session=; x=y".parse().unwrap());
-        assert_eq!(cookie_token(&h), None);
-        assert_eq!(cookie_token(&HeaderMap::new()), None);
+        h.insert(header::COOKIE, "theme=dark; lm_session_8080=abc123; __Host-lm_session=secure1; other=1".parse().unwrap());
+        assert_eq!(cookie_token(&h, false, 8080), Some("abc123"));
+        assert_eq!(cookie_token(&h, true, 8080), Some("secure1"));
+        // Another port's cookie is not ours, and over HTTPS the plain one is ignored.
+        assert_eq!(cookie_token(&h, false, 9090), None);
+        h.insert(header::COOKIE, "lm_session_8080=abc123".parse().unwrap());
+        assert_eq!(cookie_token(&h, true, 8080), None);
+        h.insert(header::COOKIE, "lm_session_8080=; x=y".parse().unwrap());
+        assert_eq!(cookie_token(&h, false, 8080), None);
+        assert_eq!(cookie_token(&HeaderMap::new(), false, 8080), None);
     }
 
     #[test]

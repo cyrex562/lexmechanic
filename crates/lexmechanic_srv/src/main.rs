@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
     if args.get(1).map(String::as_str) == Some("users") {
         return lexmechanic_srv::users_cli::run(args.into_iter().skip(2), &mut lexmechanic_srv::users_cli::StdPasswords, &mut std::io::stdout());
     }
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     let cache = Arc::new(Cache::new(&cli.library_path)?);
     // Load the field snapshot now, in the background, rather than on the first
@@ -107,6 +107,19 @@ async fn main() -> anyhow::Result<()> {
     // Login is required for `--auth`, a trusted host, or a listen address beyond
     // loopback -- and the server refuses to start in those modes with nobody to
     // log in as, rather than coming up locked or, worse, open.
+    // The desktop app's owner secret comes in the environment (an argument is
+    // visible to every process on the machine) and is removed from it so a child
+    // process (a converter, a plugin) does not inherit it.
+    if let Ok(secret) = std::env::var("LEXMECHANIC_OWNER_SECRET") {
+        std::env::remove_var("LEXMECHANIC_OWNER_SECRET");
+        match lexmechanic_srv::opts::OwnerSecret::new(secret) {
+            Some(s) => cli.opts.owner_secret = Some(s),
+            None => eprintln!("warning: LEXMECHANIC_OWNER_SECRET is too short and was ignored"),
+        }
+    }
+    if cli.opts.local_owner && cli.opts.owner_secret.is_none() {
+        eprintln!("warning: --local-owner needs LEXMECHANIC_OWNER_SECRET; without it nobody is treated as the local owner");
+    }
     let auth = lexmechanic_srv::auth::build_gate(&cli.opts, &userdb_path(&cli))?;
     let port = cli.opts.port;
     // Loopback unless the user asked otherwise (`--listen-on`) or turned on

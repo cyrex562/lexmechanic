@@ -36,19 +36,29 @@ pub struct ChangePasswordRequest {
 /// request goes back to the login page.
 pub async fn change_pw(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
     Extension(AuthenticatedUser(username)): Extension<AuthenticatedUser>,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<String, ServerError> {
     let Some(gate) = &state.auth else {
         return Err(ServerError::Forbidden("Authentication is not enabled on this server".to_string()));
     };
-    if !gate.users.verify(&username, &body.oldpw) {
+    // A stolen session cookie must not become a way to guess the password: a wrong
+    // "old password" counts toward the same ban as a wrong login, and the check is
+    // rate-limited like one.
+    let ban_key = crate::trust::client_info(&state.opts, peer.ip(), &headers).ip.to_string();
+    if gate.ban_list.is_banned(&ban_key) {
+        return Err(ServerError::Forbidden("Too many failed attempts; try again later".to_string()));
+    }
+    if !gate.check(&ban_key, &username, &body.oldpw).await {
         return Err(ServerError::BadRequest("Existing password is incorrect".to_string()));
     }
     if let Some(err) = validate_password(&body.newpw) {
         return Err(ServerError::BadRequest(err));
     }
     gate.users.change_password(&username, &body.newpw).map_err(ServerError::BadRequest)?;
+    gate.forget_verified();
     Ok(format!("password for {username} changed"))
 }
 
@@ -74,7 +84,7 @@ mod tests {
         let cache = lexmechanic_db::cache::Cache::new(dir.path()).unwrap();
         let users = UserManager::new(&dir.path().join("users.sqlite")).unwrap();
         users.add_user("alice", "hunter2", false).unwrap();
-        let auth = Some(Arc::new(AuthGate::new(users, "calibre".to_string(), 0, 5)));
+        let auth = Some(Arc::new(AuthGate::new(users, "calibre".to_string(), 10, 5)));
         (dir, AppState { libraries: None, cache: Arc::new(cache), opts: Arc::new(ServerOptions::default()), auth, changes: crate::web_socket::new_change_broadcaster(), reader_profiles: Arc::new(crate::reader_profiles::ProfileStore::new_in_memory().unwrap()), book_cache: Arc::new(crate::books_cache::BookCache::open_temp()), jobs: Arc::new(crate::jobs::JobsManager::new(4, std::time::Duration::from_secs(3600))), render_jobs: Arc::new(crate::render_endpoints::RenderJobRegistry::new()), conversion_jobs: Arc::new(crate::convert::ConversionJobRegistry::new()), news_jobs: Arc::new(crate::news::NewsJobRegistry::new()), tweak_sessions: std::sync::Arc::new(crate::tweak::TweakSessionRegistry::new()), news_schedules: std::sync::Arc::new(crate::news_scheduler::NewsScheduleStore::new_in_memory().unwrap()), tts_voice: None, plugin_store: None, plugin_registry: std::sync::Arc::new(std::sync::Mutex::new(lexmechanic_customize::registry::PluginRegistry::new())), })
     }
 
@@ -93,6 +103,32 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(state.auth.as_ref().unwrap().users.verify("alice", "new-password"));
         assert!(!state.auth.as_ref().unwrap().users.verify("alice", "hunter2"));
+    }
+
+    #[tokio::test]
+    async fn wrong_old_passwords_count_toward_the_ban() {
+        let (_dir, state) = test_state();
+        // The helper's gate bans for 10 minutes after 5 failures, keyed by the client address.
+        let router = crate::test_router(state.clone());
+        let attempt = |old: &'static str| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/users/change-pw")
+                    .header(header::AUTHORIZATION, basic_auth_header("alice", "hunter2"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"oldpw":"{old}","newpw":"new-password"}}"#)))
+                    .unwrap();
+                router.oneshot(req).await.unwrap().status()
+            }
+        };
+        for _ in 0..5 {
+            assert_eq!(attempt("wrong").await, StatusCode::BAD_REQUEST);
+        }
+        // Banned now: even the right old password is turned away.
+        assert!(state.auth.as_ref().unwrap().ban_list.is_banned("127.0.0.1"));
+        assert_eq!(attempt("hunter2").await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

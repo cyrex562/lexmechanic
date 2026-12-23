@@ -223,6 +223,7 @@ pub mod template_tester;
 pub mod tts;
 pub mod tweak;
 pub mod users;
+pub mod content_headers;
 pub mod route_access;
 pub mod session_auth;
 pub mod trust;
@@ -508,14 +509,14 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/cdb/embed-metadata/{book_ids}", post(cdb::embed_metadata_no_library))
         .route("/cdb/copy-to-library/{target_library_id}/{library_id}", post(cdb::copy_to_library))
         .route("/cdb/copy-to-library/{target_library_id}", post(cdb::copy_to_library_no_source))
-        .route("/cdb/cmd/{which}/{version}", get(cdb::cmd).post(cdb::cmd))
+        .route("/cdb/cmd/{which}/{version}", post(cdb::cmd))
         .route("/book-get-last-read-position/{library_id}/{which}", get(books::get_last_read_position))
         .route("/book-set-last-read-position/{library_id}/{book_id}/{fmt}", post(books::set_last_read_position))
         .route("/book-get-annotations/{library_id}/{which}", get(books::get_annotations))
         .route("/book-update-annotations/{library_id}/{book_id}/{fmt}", post(books::update_annotations))
         .route("/book-manifest/{book_id}/{fmt}", get(render_endpoints::book_manifest))
         .route("/book-file/{book_id}/{fmt}/{size}/{mtime}/{*name}", get(render_endpoints::book_file))
-        .route("/conversion/start/{book_id}", get(convert::start_conversion).post(convert::start_conversion))
+        .route("/conversion/start/{book_id}", post(convert::start_conversion))
         .route("/conversion/status/{job_id}", get(convert::conversion_status).post(convert::conversion_status))
         .route("/conversion/book-data/{book_id}", get(convert::conversion_book_data))
         .route("/web-socket", get(web_socket::upgrade))
@@ -595,7 +596,8 @@ pub fn router(state: AppState) -> axum::Router {
     // them. Both answer 404 when login is not enabled.
     let login_routes = axum::Router::new()
         .route("/login", get(session_auth::login_form).post(session_auth::login))
-        .route("/logout", post(session_auth::logout));
+        .route("/logout", post(session_auth::logout))
+        .route("/owner-login", get(session_auth::owner_login));
 
     // `/mathjax`/`/mathjax/{*which}` (issue #484) are the one real
     // exemption from the auth layer above -- upstream's own
@@ -626,6 +628,8 @@ pub fn router(state: AppState) -> axum::Router {
         .with_state(state)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(guard_state, guard::require_same_site))
+        // Outermost, so it also covers a refusal and the static fallback.
+        .layer(middleware::from_fn(content_headers::sandbox_content))
 }
 
 /// Converts the configured megabyte limit into bytes.

@@ -137,13 +137,15 @@ pub fn resolve_pdfium(app: &AppHandle) -> Option<PathBuf> {
 /// it is the positional argument, and the broker would skip a duplicate
 /// path anyway.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn(bin: &Path, library_path: &Path, static_dir: &Path, port: u16, listen_on: &str, extra_flags: &[String], pdfium: Option<&Path>, also_serve: &[PathBuf], log: Option<std::fs::File>) -> io::Result<Child> {
+pub fn spawn(bin: &Path, library_path: &Path, static_dir: &Path, port: u16, listen_on: &str, extra_flags: &[String], owner_secret: &str, pdfium: Option<&Path>, also_serve: &[PathBuf], log: Option<std::fs::File>) -> io::Result<Child> {
     let mut cmd = Command::new(bin);
     // Loopback unless the user turned remote access on, and then only as far as
     // they chose. The server's own default (0.0.0.0, as calibre's) would expose
     // the library to the LAN and trigger a firewall prompt.
     cmd.arg(library_path).arg("--static-dir").arg(static_dir).arg("--port").arg(port.to_string()).arg("--listen-on").arg(listen_on);
     cmd.args(extra_flags);
+    // In the environment, not on the command line: every process can read arguments.
+    cmd.env(crate::owner::ENV_VAR, owner_secret);
     for other in also_serve {
         // A library the user has since deleted or unplugged must not stop
         // the app from starting; `LibraryBroker::new` skips a path with no
