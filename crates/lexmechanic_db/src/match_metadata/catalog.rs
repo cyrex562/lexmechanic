@@ -349,7 +349,7 @@ mod tests {
         }
         assert_eq!((ol.requests.load(Ordering::SeqCst), g.requests.load(Ordering::SeqCst)), (1, 0));
         assert_eq!(ol.agents.lock().unwrap()[0], USER_AGENT);
-        assert!(!USER_AGENT.to_lowercase().contains("cyrex"));
+        assert!(!USER_AGENT.contains('@'), "no contact details in the User-Agent");
     }
 
     #[test]
