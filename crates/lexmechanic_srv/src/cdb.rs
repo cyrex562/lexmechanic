@@ -48,7 +48,7 @@
 //!   -- `copy_one_book` itself doesn't support it, see that module's
 //!   doc), and `preserve_date`/`automerge_action` aren't accepted at
 //!   all rather than accepted-but-inert.
-//! - `GET/POST /cdb/cmd/{which}/{version}` (issue #426, `cdb_run`) --
+//! - `POST /cdb/cmd/{which}/{version}` (issue #426, `cdb_run`) --
 //!   the generic `calibredb`-CLI-over-HTTP dispatcher, narrowed to a
 //!   representative subset of `lexmechanic_db::cli` commands (`search`,
 //!   `show_metadata`, `remove` -- both read-only and write shapes
@@ -1248,7 +1248,7 @@ pub struct CmdQuery {
     library_id: Option<String>,
 }
 
-/// `GET/POST /cdb/cmd/{which}/{version}`. Port of `cdb_run` --
+/// `POST /cdb/cmd/{which}/{version}`. Port of `cdb_run` --
 /// `which` names a [`remote_command`] (a representative subset of
 /// `lexmechanic_db::cli` commands, see that function's own doc for
 /// scope), `version` must match its declared version (a real

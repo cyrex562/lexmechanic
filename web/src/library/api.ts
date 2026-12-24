@@ -2354,6 +2354,39 @@ export interface LibraryInfo {
   libraries: Record<string, string>;
   /** Where the library lives and whether another program has it open (#258); null from an older server. */
   storage: StorageInfo | null;
+  /** Who is signed in, when the server asks for a login; null in the desktop app and on a server with login off. */
+  user: SignedInUser | null;
+}
+
+/** The account a login session belongs to. */
+export interface SignedInUser {
+  name: string;
+  readonly: boolean;
+}
+
+/** Reads the `user` field of `/ajax/library-info`; null when absent or malformed. */
+export function parseSignedInUser(raw: unknown): SignedInUser | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as { name?: unknown; readonly?: unknown };
+  if (typeof o.name !== "string" || o.name === "") return null;
+  return { name: o.name, readonly: o.readonly === true };
+}
+
+/**
+ * Ends this browser's login session and returns to the login page.
+ *
+ * The server answers with a redirect to `/login`, which is what we want to
+ * land on, so the request's own outcome is not interesting: a failure (the
+ * server is gone) still leaves the user at the login page, which is the right
+ * place to find out.
+ */
+export async function signOut(): Promise<void> {
+  try {
+    await fetch("/logout", { method: "POST", redirect: "manual" });
+  } catch {
+    // Fall through to the login page.
+  }
+  window.location.assign("/login");
 }
 
 /**
@@ -2366,10 +2399,10 @@ export interface LibraryInfo {
 export async function fetchLibraryInfo(): Promise<LibraryInfo> {
   const res = await fetch("/ajax/library-info");
   if (!res.ok) throw new Error(`library info: ${res.status}`);
-  const body = (await res.json()) as { library_map?: Record<string, string>; default_library?: string; library_path?: string; storage?: unknown };
+  const body = (await res.json()) as { library_map?: Record<string, string>; default_library?: string; library_path?: string; storage?: unknown; user?: unknown };
   const id = body.default_library ?? "default";
   const libraries = body.library_map ?? {};
-  return { name: libraries[id] ?? "Library", path: body.library_path ?? "", id, libraries, storage: parseStorageInfo(body.storage) };
+  return { name: libraries[id] ?? "Library", path: body.library_path ?? "", id, libraries, storage: parseStorageInfo(body.storage), user: parseSignedInUser(body.user) };
 }
 
 /**

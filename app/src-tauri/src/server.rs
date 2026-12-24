@@ -120,9 +120,14 @@ pub fn resolve_pdfium(app: &AppHandle) -> Option<PathBuf> {
 }
 
 /// Spawns `lexmechanic_srv <library_path> --static-dir <static_dir> --port
-/// <port>` -- real auth stays off (`lexmechanic_srv`'s own default with no
-/// `--add-user` ever called): a locally-spawned server that only this
-/// app's own window ever talks to has nothing to authenticate against.
+/// <port> --listen-on <listen_on> <extra_flags...>`.
+///
+/// With remote access off, `listen_on` is `127.0.0.1` and the flags only say that
+/// the window is the machine's owner (`--local-owner`): a locally-spawned server
+/// that only this app's own window talks to has nothing to authenticate against.
+/// With it on they add `--auth` and `--trusted-host`, so every other device must
+/// log in (`remote_access::RemoteAccess::server_flags`).
+///
 /// `also_serve` are the user's other known libraries, passed as
 /// `--library` so that a `library_id` in a URL means something (#959).
 /// Without them the server hosts one library and copy-to-library has
@@ -131,12 +136,16 @@ pub fn resolve_pdfium(app: &AppHandle) -> Option<PathBuf> {
 /// The currently-open library is deliberately not repeated in this list:
 /// it is the positional argument, and the broker would skip a duplicate
 /// path anyway.
-pub fn spawn(bin: &Path, library_path: &Path, static_dir: &Path, port: u16, pdfium: Option<&Path>, also_serve: &[PathBuf], log: Option<std::fs::File>) -> io::Result<Child> {
+#[allow(clippy::too_many_arguments)]
+pub fn spawn(bin: &Path, library_path: &Path, static_dir: &Path, port: u16, listen_on: &str, extra_flags: &[String], owner_secret: &str, pdfium: Option<&Path>, also_serve: &[PathBuf], log: Option<std::fs::File>) -> io::Result<Child> {
     let mut cmd = Command::new(bin);
-    // Loopback only: the desktop app's server is private to this machine.
-    // The server's own default (0.0.0.0, as calibre's) would expose the
-    // library to the LAN with no login and trigger a firewall prompt.
-    cmd.arg(library_path).arg("--static-dir").arg(static_dir).arg("--port").arg(port.to_string()).arg("--listen-on").arg("127.0.0.1");
+    // Loopback unless the user turned remote access on, and then only as far as
+    // they chose. The server's own default (0.0.0.0, as calibre's) would expose
+    // the library to the LAN and trigger a firewall prompt.
+    cmd.arg(library_path).arg("--static-dir").arg(static_dir).arg("--port").arg(port.to_string()).arg("--listen-on").arg(listen_on);
+    cmd.args(extra_flags);
+    // In the environment, not on the command line: every process can read arguments.
+    cmd.env(crate::owner::ENV_VAR, owner_secret);
     for other in also_serve {
         // A library the user has since deleted or unplugged must not stop
         // the app from starting; `LibraryBroker::new` skips a path with no

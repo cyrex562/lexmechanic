@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
+use crate::remote_access::RemoteAccess;
+
 /// Recent-libraries list is capped here, not left unbounded -- a
 /// small, fixed number of one-click "switch to" targets is the real
 /// value; growing this indefinitely as libraries get opened over
@@ -54,11 +56,15 @@ struct Settings {
     /// without being asked.
     #[serde(default)]
     auto_add_folder: Option<PathBuf>,
+    /// Whether other devices may reach the library, and how (T37). Off unless the
+    /// user turned it on; an old `settings.json` with no such key stays off.
+    #[serde(default)]
+    remote_access: RemoteAccess,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { library_path: None, recent_libraries: Vec::new(), auto_reopen: true, auto_add_folder: None }
+        Settings { library_path: None, recent_libraries: Vec::new(), auto_reopen: true, auto_add_folder: None, remote_access: RemoteAccess::default() }
     }
 }
 
@@ -161,4 +167,23 @@ pub fn set_auto_add_folder(app: &AppHandle, folder: Option<PathBuf>) -> std::io:
     let mut settings = read(app);
     settings.auto_add_folder = folder;
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
+}
+
+/// The remote-access settings (off by default).
+pub fn get_remote_access(app: &AppHandle) -> RemoteAccess {
+    read(app).remote_access
+}
+
+/// Stores the remote-access settings.
+pub fn set_remote_access(app: &AppHandle, remote: RemoteAccess) -> std::io::Result<()> {
+    let path = settings_path(app)?;
+    let mut settings = read(app);
+    settings.remote_access = remote;
+    std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
+}
+
+/// Where the remote logins live: the app's config folder, so they do not change
+/// with whichever library is open.
+pub fn users_db_path(app: &AppHandle) -> std::io::Result<PathBuf> {
+    Ok(settings_path(app)?.with_file_name("remote-users.sqlite"))
 }

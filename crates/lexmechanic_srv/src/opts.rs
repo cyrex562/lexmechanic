@@ -16,6 +16,39 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+/// The per-launch secret that proves a request comes from the desktop app's own
+/// window (see `trust`): 256 random bits the app generates, passes to the server
+/// in the environment, and presents as a cookie (the window) or a header (the
+/// app's own HTTP client). Debug prints nothing of it.
+#[derive(Clone)]
+pub struct OwnerSecret(pub String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl OwnerSecret {
+    /// The shortest secret accepted: 32 hex characters is 128 bits; the app sends 64.
+    pub const MIN_LEN: usize = 32;
+
+    pub fn new(value: String) -> Option<OwnerSecret> {
+        (value.len() >= Self::MIN_LEN).then(|| OwnerSecret(value, Default::default()))
+    }
+
+    /// Spends the one-time `/owner-login` token: true the first time only.
+    pub fn claim(&self) -> bool {
+        !self.1.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for OwnerSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for OwnerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerSecret(..)")
+    }
+}
+
 /// Port of `raw_options`/`Options`.
 #[derive(Debug, Clone, Parser, Serialize, Deserialize)]
 #[command(about = "Lexmechanic content server")]
@@ -95,10 +128,12 @@ pub struct ServerOptions {
     /// Password based authentication to access the server
     #[arg(long, default_value_t = false)]
     pub auth: bool,
-    /// Allow un-authenticated local connections to make changes
+    /// Allow un-authenticated local connections to make changes.
+    /// Accepted for compatibility with calibre's options; **not enforced** (see `--local-owner`)
     #[arg(long, default_value_t = false)]
     pub local_write: bool,
-    /// Allow un-authenticated connections from specific IP addresses to make changes
+    /// Allow un-authenticated connections from specific IP addresses to make changes.
+    /// Accepted for compatibility with calibre's options; **not enforced**
     #[arg(long)]
     pub trusted_ips: Option<String>,
     /// Path to user database
@@ -107,12 +142,39 @@ pub struct ServerOptions {
     /// HTTP authentication mode: "auto", "basic", or "digest"
     #[arg(long, default_value = "auto")]
     pub auth_mode: String,
-    /// Temporarily ban an IP after repeated login failures, for this many minutes (0 = no banning)
-    #[arg(long, default_value_t = 0)]
-    pub ban_for: i64,
+    /// Temporarily ban an IP after repeated login failures, for this many minutes (0 = no banning).
+    /// Unset: off for a plain local server, 10 minutes once the server is reachable
+    /// from elsewhere (a trusted host, or a listen address beyond loopback)
+    #[arg(long)]
+    pub ban_for: Option<i64>,
     /// Number of login failures after which an IP address is banned
     #[arg(long, default_value_t = 5)]
     pub ban_after: i64,
+    /// A public name this server is reached by through a proxy, for example the
+    /// `box.tailnet.ts.net` that `tailscale serve` publishes. Accepted as `Host`
+    /// with any port or none, and turns login on for requests that carry it.
+    /// Repeatable
+    #[arg(long = "trusted-host")]
+    #[serde(default)]
+    pub trusted_host: Vec<String>,
+    /// IP address of a reverse proxy whose `X-Forwarded-For`/`X-Forwarded-Proto` are
+    /// believed. Repeatable. Default: loopback, when any --trusted-host is given
+    /// (`tailscale serve` connects from 127.0.0.1)
+    #[arg(long = "trusted-proxy")]
+    #[serde(default)]
+    pub trusted_proxy: Vec<String>,
+    /// Let requests that come from this machine and name a loopback address
+    /// (`127.0.0.1`, `localhost`) skip the login, even when remote access is on.
+    /// The desktop app sets this: its window is the machine's owner. Requests
+    /// through a trusted host or a proxy never qualify. Off for a headless server
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub local_owner: bool,
+    /// Set by `main` from `LEXMECHANIC_OWNER_SECRET`, never from the command line (an
+    /// argument is visible to every user of the machine). See [`OwnerSecret`].
+    #[arg(skip)]
+    #[serde(skip)]
+    pub owner_secret: Option<OwnerSecret>,
     /// Comma separated list of user-defined metadata fields to hide from OPDS/mobile views
     #[arg(long)]
     pub ignored_fields: Option<String>,

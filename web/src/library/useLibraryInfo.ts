@@ -16,7 +16,7 @@ import { confirmDialog } from "../components/dialogs/confirm";
 import { tauriInvoke } from "../tauri";
 import {
   cancelLibraryJob, describeJobProgress, fetchChangeLogStatus, fetchLibraryInfo, fetchLibraryJobs, fetchUntracked, repairChangeLog, resumableJob, resumeLibraryJob, runningLibraryJob, scanLibrary, switchWarning,
-  type LibraryJob,
+  type LibraryJob, type SignedInUser,
 } from "./api";
 import { changeLogBanner, type ChangeLogStatus } from "./changeLog";
 import { describeScanOutcome, dismissKey, type UntrackedCount } from "./scanPrompt";
@@ -26,6 +26,8 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
   const libraryName = ref("");
   const libraryPath = ref("");
   const storage = ref<StorageInfo | null>(null);
+  // Who is signed in, for the user menu; null when the server has no login (the desktop app).
+  const currentUser = ref<SignedInUser | null>(null);
   const banner = computed(() => storageBanner(storage.value));
   const bannerDismissed = ref(false);
 
@@ -70,6 +72,7 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
     try {
       const info = await fetchLibraryInfo();
       storage.value = info.storage;
+      currentUser.value = info.user;
       libraryName.value = info.name;
       libraryPath.value = info.path;
       libraryId.value = info.id;
@@ -316,7 +319,7 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
   }
 
   return {
-    libraryName, libraryPath, libraryId, libraryMap, copyTargets, storage, banner, bannerDismissed,
+    libraryName, libraryPath, libraryId, libraryMap, copyTargets, storage, currentUser, banner, bannerDismissed,
     changeLogWarning, changeLogRepairBusy, changeLogRepairError, refreshChangeLogStatus, repairChangeLogNow,
     loadLibraryInfo, markRowsReady,
     untracked, scanPromptDismissed, promptScanBusy, promptScanProgress, promptScanSummary, promptScanError, scanFromPrompt, stopPromptScan, dismissScanPrompt, closeScanResult,
