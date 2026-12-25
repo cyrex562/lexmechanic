@@ -13,6 +13,7 @@ export interface RemoteAccessSettings {
   mode: RemoteMode;
   trusted_host: string;
   listen_on: string;
+  browse_roots: string[];
   last_error: string | null;
 }
 
@@ -78,3 +79,4 @@ export const addRemoteUser = (name: string, password: string, readonly: boolean)
 export const removeRemoteUser = (name: string) => tauriInvoke<RemoteUser[]>("remote_users_remove", { name });
 export const setRemoteUserPassword = (name: string, password: string) => tauriInvoke<void>("remote_users_set_password", { name, password });
 export const setRemoteUserReadonly = (name: string, readonly: boolean) => tauriInvoke<RemoteUser[]>("remote_users_set_readonly", { name, readonly });
+export const pickBrowseRootFolder = () => tauriInvoke<string | null>("pick_folder");

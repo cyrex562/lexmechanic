@@ -37,7 +37,7 @@ useKeepScroll(listEl);
 // `selectedIds` feeds "Move selected books here" in the Folders tree; bumping
 // `refreshKey` reloads the tree and the categories (a column or a move changed them).
 // `virtualLibrary` is the one in use: the category counts (and which items are listed) are over its books.
-const props = withDefaults(defineProps<{ selectedIds?: number[]; refreshKey?: number; virtualLibrary?: string }>(), { selectedIds: () => [], refreshKey: 0, virtualLibrary: "" });
+const props = withDefaults(defineProps<{ selectedIds?: number[]; refreshKey?: number; virtualLibrary?: string; readonly?: boolean }>(), { selectedIds: () => [], refreshKey: 0, virtualLibrary: "", readonly: false });
 const emit = defineEmits<{ select: [query: string, label: string]; "view-note": [field: string, itemName: string]; renamed: []; "folders-changed": [] }>();
 
 const categories = ref<CategoryEntry[]>([]);
@@ -159,11 +159,12 @@ const itemMenu = ref<{ x: number; y: number; key: CategoryKey; item: CategoryIte
 const itemMenuEntries = computed<ContextMenuEntry<ItemMenuId>[]>(() => {
   const target = itemMenu.value;
   if (!target) return [];
-  return [
-    { id: "search", label: `Show books in “${target.item.name}”`, enabled: true },
-    { id: "rename", label: "Rename or merge…", enabled: RENAMEABLE_CATEGORIES.includes(target.key), startsGroup: true },
-    { id: "note", label: "View or edit note…", enabled: true },
-  ];
+  const entries: ContextMenuEntry<ItemMenuId>[] = [{ id: "search", label: `Show books in “${target.item.name}”`, enabled: true }];
+  if (!props.readonly) {
+    entries.push({ id: "rename", label: "Rename or merge…", enabled: RENAMEABLE_CATEGORIES.includes(target.key), startsGroup: true });
+  }
+  entries.push({ id: "note", label: props.readonly ? "View note…" : "View or edit note…", enabled: true, startsGroup: props.readonly });
+  return entries;
 });
 
 function openItemMenu(key: CategoryKey, item: CategoryItem, event: MouseEvent) {
@@ -239,7 +240,7 @@ const findOpen = ref(false);
       Nothing to browse yet. Authors, series and tags appear here once the library has books.
     </p>
 
-    <FoldersTree :selected-ids="selectedIds" :refresh-key="refreshKey" @select="(q, l) => emit('select', q, l)" @changed="emit('folders-changed')" />
+    <FoldersTree :selected-ids="selectedIds" :refresh-key="refreshKey" :readonly="readonly" @select="(q, l) => emit('select', q, l)" @changed="emit('folders-changed')" />
 
     <ul ref="listEl" class="cat-list">
       <li v-for="cat in categories" :key="cat.url">

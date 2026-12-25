@@ -39,7 +39,7 @@ useKeepScroll(rootEl);
 
 const vFocus = { mounted: (el: HTMLElement) => el.focus() };
 
-const props = defineProps<{ selectedIds: number[]; refreshKey: number }>();
+const props = withDefaults(defineProps<{ selectedIds: number[]; refreshKey: number; readonly?: boolean }>(), { readonly: false });
 const emit = defineEmits<{ select: [query: string, label: string]; changed: [] }>();
 
 const folders = ref<LibraryFolder[]>([]);
@@ -336,6 +336,9 @@ const menu = ref<{ x: number; y: number; path: string } | null>(null);
 const menuEntries = computed<ContextMenuEntry<MenuId>[]>(() => {
   const target = menu.value;
   if (!target) return [];
+  if (props.readonly) {
+    return [{ id: "show", label: "Show books in this folder", enabled: true }];
+  }
   const folder = folders.value.find((f) => f.path === target.path);
   const n = props.selectedIds.length;
   return [
@@ -370,7 +373,7 @@ async function onChoose(id: MenuId) {
 const dropTarget = ref<string | null>(null);
 
 function onDragOver(path: string, event: DragEvent) {
-  if (!event.dataTransfer || !hasBooksDrag(event.dataTransfer)) return;
+  if (props.readonly || !event.dataTransfer || !hasBooksDrag(event.dataTransfer)) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = "move";
   dropTarget.value = path;
@@ -378,7 +381,7 @@ function onDragOver(path: string, event: DragEvent) {
 
 async function onDrop(path: string, event: DragEvent) {
   dropTarget.value = null;
-  if (!event.dataTransfer || !hasBooksDrag(event.dataTransfer)) return;
+  if (props.readonly || !event.dataTransfer || !hasBooksDrag(event.dataTransfer)) return;
   event.preventDefault();
   const ids = readBooksDrag(event.dataTransfer);
   if (ids.length > 0) await beginMove(ids, path);
@@ -406,7 +409,7 @@ function planTitle(): string {
         <span class="folders-name">Folders</span>
         <span class="count">{{ total }}</span>
       </button>
-      <button type="button" class="folders-add" title="New top-level folder" aria-label="New top-level folder" data-testid="new-root-folder" @click="askNew('')">+</button>
+      <button v-if="!readonly" type="button" class="folders-add" title="New top-level folder" aria-label="New top-level folder" data-testid="new-root-folder" @click="askNew('')">+</button>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
     <label v-if="open && authorFolders > 0" class="folders-authors" data-testid="author-folders-toggle" title="calibre keeps each author's books in a folder named for the author. Show them in this tree.">

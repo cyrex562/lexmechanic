@@ -8,9 +8,10 @@ import { describeUnsaved, dirtySections, SECTION_LABEL, type SectionKey } from "
 import { getMinChars, setMinChars } from "../library/fieldValues";
 import { getSkin, setSkin, SKINS, type Skin } from "../library/skin";
 import { isTauri, tauriInvoke } from "../tauri";
+import ServerFolderBrowser from "../components/ServerFolderBrowser.vue";
 import RemoteAccessSettings from "./RemoteAccessSettings.vue";
 import { activeRules, COLORING_RULES_PROFILE, DEFAULT_COLORING_RULES, type ColoringRule, type ColoringRulesPrefs } from "../library/coloringRules";
-import { fetchPluginCatalog, inspectPlugin, installFromCatalog, installPlugin, listPlugins, removePlugin, setPluginEnabled, type CatalogPlugin, type InstalledPlugin, getEmailAccount, saveEmailAccount, type EmailAccount } from "../library/api";
+import { fetchLibraryInfo, fetchPluginCatalog, inspectPlugin, installFromCatalog, installPlugin, listPlugins, removePlugin, setPluginEnabled, type CatalogPlugin, type InstalledPlugin, getEmailAccount, saveEmailAccount, type EmailAccount } from "../library/api";
 import { DEFAULT_KEYMAP, DEFAULT_LIBRARY_PREFS, DEFAULT_READER_PREFS, DEFAULT_TOOLBAR_PREFS, fetchProfile, KEYMAP_ACTION_LABELS, KEYMAP_PROFILE, LIBRARY_PREFS_PROFILE, READER_PREFS_PROFILE, saveProfile, TOOLBAR_ACTIONS, TOOLBAR_PREFS_PROFILE, type KeymapAction, type KeymapPrefs, type LibraryPrefs, type ReaderPrefs, type ToolbarActionId, type ToolbarPrefs } from "./api";
 
 const suggestMinChars = ref(getMinChars());
@@ -261,6 +262,24 @@ const error = ref<string | null>(null);
 
 const autoReopen = ref(true);
 const showAppSettings = ref(false);
+const canBrowseFs = ref(false);
+const isReadOnly = ref(false);
+const pluginBrowseOpen = ref(false);
+
+async function loadServerCapabilities() {
+  try {
+    const info = await fetchLibraryInfo();
+    canBrowseFs.value = info.canBrowseFs;
+    isReadOnly.value = info.user?.readonly === true;
+  } catch {
+    // Offline or test fixture without /ajax/library-info: keep defaults.
+  }
+}
+
+function onPluginZipPicked(path: string) {
+  pluginPath.value = path;
+  pluginBrowseOpen.value = false;
+}
 
 async function load() {
   loading.value = true;
@@ -293,6 +312,7 @@ async function load() {
 }
 onMounted(() => {
   load();
+  void loadServerCapabilities();
   void loadCatalog();
   void loadEmailAccount();
   void loadColoringRules();
@@ -408,9 +428,10 @@ const navSections = computed(() => {
     { id: "keyboard", label: "Keyboard shortcuts", key: "keyboard" },
     { id: "toolbar", label: "Toolbar", key: "toolbar" },
   ];
-  if (pluginsAvailable.value) list.push({ id: "auto-add", label: "Auto-add folder" });
-  list.push({ id: "colors", label: "Row colors", key: "colors" }, { id: "email", label: "Email", key: "email" });
-  if (pluginsAvailable.value) list.push({ id: "plugins", label: "Plugins" });
+  if (pluginsAvailable.value && !isReadOnly.value) list.push({ id: "auto-add", label: "Auto-add folder" });
+  list.push({ id: "colors", label: "Row colors", key: "colors" });
+  if (!isReadOnly.value) list.push({ id: "email", label: "Email", key: "email" });
+  if (pluginsAvailable.value && !isReadOnly.value) list.push({ id: "plugins", label: "Plugins" });
   if (showAppSettings.value) list.push({ id: "remote", label: "Remote access" }, { id: "app", label: "App" });
   return list;
 });
@@ -457,6 +478,7 @@ async function toggleAutoReopen() {
     </header>
 
     <p v-if="loading" class="status">Loading…</p>
+    <p v-if="isReadOnly" class="status" role="status" data-testid="settings-readonly-note">You are signed in with a read-only account. Your personal display and reading preferences can still be saved; server settings are hidden.</p>
     <p v-if="error" class="error">{{ error }}</p>
     <p v-if="savedMessage" class="saved">{{ savedMessage }}</p>
 
@@ -566,7 +588,7 @@ async function toggleAutoReopen() {
         </ul>
       </section>
 
-      <section v-if="pluginsAvailable" id="settings-auto-add" class="pane">
+      <section v-if="pluginsAvailable && !isReadOnly" id="settings-auto-add" class="pane">
         <h3>Auto-add folder</h3>
         <template v-if="isTauri()">
           <p class="hint">
@@ -615,7 +637,7 @@ async function toggleAutoReopen() {
         <p class="hint">{{ activeRules(coloringRules).length }} rule{{ activeRules(coloringRules).length === 1 ? "" : "s" }} active.</p>
       </section>
 
-      <section id="settings-email" class="pane">
+      <section v-if="!isReadOnly" id="settings-email" class="pane">
         <h3>Email</h3>
         <p class="hint">
           Used when sending a book by email. Everything here is saved except the
@@ -637,7 +659,7 @@ async function toggleAutoReopen() {
         <label class="field">Send from <input v-model="emailAccount.from" type="email" placeholder="e.g. you@example.com" /></label>
       </section>
 
-      <section v-if="pluginsAvailable" id="settings-plugins" class="pane">
+      <section v-if="pluginsAvailable && !isReadOnly" id="settings-plugins" class="pane">
         <h3>Plugins</h3>
         <p class="hint">Installing, enabling and removing a plugin takes effect at once.</p>
         <p class="hint">
@@ -675,8 +697,12 @@ async function toggleAutoReopen() {
 
         <label class="field">
           Install from a plugin package (.zip)
-          <input v-model="pluginPath" type="text" placeholder="e.g. /path/to/plugin.zip" />
+          <span class="plugin-path-row">
+            <input v-model="pluginPath" type="text" placeholder="e.g. /path/to/plugin.zip" />
+            <button v-if="canBrowseFs" type="button" :disabled="pluginBusy" data-testid="plugin-browse" @click="pluginBrowseOpen = true">Browse…</button>
+          </span>
         </label>
+        <ServerFolderBrowser v-if="pluginBrowseOpen" title="Choose plugin package (.zip)" mode="file" :extensions="['zip']" @close="pluginBrowseOpen = false" @select="onPluginZipPicked" />
         <div class="plugin-actions">
           <button type="button" :disabled="pluginBusy || !pluginPath.trim()" @click="inspectPluginPath">
             {{ pluginBusy ? "Reading…" : "Review before installing" }}
@@ -1017,6 +1043,15 @@ async function toggleAutoReopen() {
   flex: 1;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--fs-small);
+}
+.plugin-path-row {
+  display: flex;
+  gap: 0.5em;
+  align-items: center;
+}
+.plugin-path-row input {
+  flex: 1;
+  min-width: 0;
 }
 
 </style>

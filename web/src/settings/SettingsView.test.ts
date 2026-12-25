@@ -151,4 +151,23 @@ describe("the one Save", () => {
     expect(ids).toEqual(["appearance", "library", "typing", "reading", "keyboard", "toolbar", "colors", "email"]);
     expect(el.querySelector("#settings-plugins")).toBeNull();
   });
+
+  it("hides server-mutating sections and shows a notice for read-only accounts", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const json = (body: unknown) => ({ ok: true, status: 200, statusText: "OK", json: async () => body, text: async () => JSON.stringify(body) });
+      if (url.startsWith("/ajax/library-info")) return json({ default_library: "default", library_map: { default: "Lib" }, user: { name: "ro", readonly: true }, can_browse_fs: false });
+      if (url.startsWith("/reader-profiles/get-all")) return json({});
+      if (url.startsWith("/plugins/list")) return json({ plugins: [] });
+      if (url.startsWith("/email-account")) return json({ account: null, ok: true });
+      return { ok: false, status: 503, statusText: "Service Unavailable", json: async () => ({}), text: async () => "" };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const el = await mount();
+    await settle();
+    expect(el.querySelector('[data-testid="settings-readonly-note"]')).not.toBeNull();
+    expect(el.querySelector("#settings-auto-add")).toBeNull();
+    expect(el.querySelector("#settings-email")).toBeNull();
+    expect(el.querySelector("#settings-plugins")).toBeNull();
+    expect(el.querySelector('[data-nav="email"]')).toBeNull();
+  });
 });

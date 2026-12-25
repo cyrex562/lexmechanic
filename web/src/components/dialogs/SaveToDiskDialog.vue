@@ -3,14 +3,16 @@
 // acts on, evaluating a real calibre-template-language `{field}`-shorthand path
 // template per book server-side.
 
-import { onMounted, ref, useId } from "vue";
+import { computed, onMounted, ref, useId } from "vue";
 
 import { saveToDisk } from "../../library/api";
 import type { SaveToDiskResult } from "../../library/api";
 import { DEFAULT_LIBRARY_PREFS, DEFAULT_SAVE_TO_DISK_TEMPLATE, fetchProfile, LIBRARY_PREFS_PROFILE, saveProfile, type LibraryPrefs } from "../../settings/api";
+import { isTauri, tauriInvoke } from "../../tauri";
 import Dialog from "../Dialog.vue";
+import ServerFolderBrowser from "../ServerFolderBrowser.vue";
 
-const props = defineProps<{ ids: number[] }>();
+const props = withDefaults(defineProps<{ ids: number[]; canBrowseFs?: boolean }>(), { canBrowseFs: false });
 const emit = defineEmits<{ close: [] }>();
 const formId = `save-to-disk-form-${useId()}`;
 
@@ -19,6 +21,26 @@ const saveToDiskDest = ref("");
 const saveToDiskBusy = ref(false);
 const saveToDiskResults = ref<SaveToDiskResult[]>([]);
 const saveToDiskError = ref<string | null>(null);
+const browseOpen = ref(false);
+const canBrowse = computed(() => isTauri() || props.canBrowseFs);
+
+async function browseDest() {
+  if (isTauri()) {
+    try {
+      const picked = await tauriInvoke<string | null>("pick_folder");
+      if (picked) saveToDiskDest.value = picked;
+    } catch (e) {
+      saveToDiskError.value = e instanceof Error ? e.message : String(e);
+    }
+    return;
+  }
+  if (props.canBrowseFs) browseOpen.value = true;
+}
+
+function onServerFolderPicked(path: string) {
+  saveToDiskDest.value = path;
+  browseOpen.value = false;
+}
 
 // Restored on open rather than in `loadLibraryPrefs`, which runs before this exists.
 onMounted(() => void restoreSaveTemplate());
@@ -79,9 +101,13 @@ async function runSaveToDisk() {
         </label>
         <label class="news-field">
           Destination folder (absolute path)
-          <input v-model="saveToDiskDest" placeholder="/home/me/Books" :disabled="saveToDiskBusy" />
+          <span class="dest-row">
+            <input v-model="saveToDiskDest" placeholder="/home/me/Books" :disabled="saveToDiskBusy" />
+            <button v-if="canBrowse" type="button" :disabled="saveToDiskBusy" data-testid="browse" @click="browseDest">Browse…</button>
+          </span>
         </label>
       </form>
+      <ServerFolderBrowser v-if="browseOpen" title="Choose destination folder" :initial-path="saveToDiskDest" @close="browseOpen = false" @select="onServerFolderPicked" />
       <p v-if="saveToDiskError" class="error">{{ saveToDiskError }}</p>
       <ul v-if="saveToDiskResults.length" class="manage-list">
         <li v-for="r in saveToDiskResults" :key="r.book_id">
@@ -125,5 +151,14 @@ async function runSaveToDisk() {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   resize: vertical;
+}
+.dest-row {
+  display: flex;
+  gap: 0.5em;
+  align-items: center;
+}
+.dest-row input {
+  flex: 1;
+  min-width: 0;
 }
 </style>

@@ -9,6 +9,7 @@
 // off. Choices and wording: ../library/importFolder.ts.
 
 import Dialog from "./Dialog.vue";
+import ServerFolderBrowser from "./ServerFolderBrowser.vue";
 import { computed, onMounted, ref } from "vue";
 
 import { absorbLibrary, cancelLibraryJob, describeJobProgress, fetchAbsorbable, importFolder } from "../library/api";
@@ -16,10 +17,12 @@ import { absorbProblems, describeAbsorb, describeAbsorbable, type AbsorbReport, 
 import { DEFAULT_IMPORT, DUPLICATE_POLICIES, IMPORT_LAYOUTS, IMPORT_MODES, describeImport, importProblems, validateSource, type DuplicatePolicy, type ImportMode, type ImportReport } from "../library/importFolder";
 import { isTauri, tauriInvoke } from "../tauri";
 
-const props = defineProps<{ initialSource?: string }>();
+const props = withDefaults(defineProps<{ initialSource?: string; canBrowseFs?: boolean }>(), { canBrowseFs: false });
 const emit = defineEmits<{ close: []; imported: [] }>();
 
 const source = ref(props.initialSource ?? "");
+const browseOpen = ref(false);
+const canBrowse = computed(() => isTauri() || props.canBrowseFs);
 const mode = ref<ImportMode>(DEFAULT_IMPORT.mode);
 const policy = ref<DuplicatePolicy>(DEFAULT_IMPORT.policy);
 const recursive = ref(DEFAULT_IMPORT.recursive);
@@ -95,12 +98,21 @@ async function cancelAbsorb() {
 onMounted(loadNested);
 
 async function browse() {
+  if (!isTauri()) {
+    if (props.canBrowseFs) browseOpen.value = true;
+    return;
+  }
   try {
     const picked = await tauriInvoke<string | null>("choose_import_folder");
     if (picked) source.value = picked;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   }
+}
+
+function onServerFolderPicked(path: string) {
+  source.value = path;
+  browseOpen.value = false;
 }
 
 async function start() {
@@ -150,9 +162,10 @@ async function cancel() {
       Folder
       <span class="import-source">
         <input v-model="source" placeholder="Full path of the folder, e.g. D:\Books\Inbox" :disabled="busy" spellcheck="false" />
-        <button v-if="isTauri()" type="button" :disabled="busy" @click="browse">Browse…</button>
+        <button v-if="canBrowse" type="button" :disabled="busy" data-testid="browse" @click="browse">Browse…</button>
       </span>
     </label>
+    <ServerFolderBrowser v-if="browseOpen" title="Choose folder to import" :initial-path="source" @close="browseOpen = false" @select="onServerFolderPicked" />
     <p v-if="problem" class="error" role="alert">{{ problem }}</p>
 
     <label class="field">

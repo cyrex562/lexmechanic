@@ -202,6 +202,10 @@ fn is_allowed_cover_content_type(content_type: &str) -> bool {
 }
 
 const MAX_COVER_REDIRECTS: u32 = 5;
+/// Maximum proxied cover image size (10 MiB) so an upstream server cannot OOM
+/// this process by streaming an unbounded body.
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const COVER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 enum HopOutcome {
     Redirect(String),
@@ -244,17 +248,22 @@ async fn fetch_cover_with_revalidated_redirects(start_url: &str) -> Result<(Vec<
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err(CoverFetchError::Invalid(format!("{current}: only http/https URLs are allowed")));
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(CoverFetchError::Invalid(format!("{current}: URLs with credentials are not allowed")));
+        }
         let host = parsed.host_str().ok_or_else(|| CoverFetchError::Invalid(format!("{current}: no host")))?.to_string();
         let port = parsed.port_or_known_default().unwrap_or(443);
         crate::net_guard::resolve_and_check(&host, port).await.map_err(|e| CoverFetchError::Invalid(format!("{current}: {e}")))?;
 
         let hop_url = current.clone();
         let outcome = tokio::task::spawn_blocking(move || -> Result<HopOutcome, String> {
+            use std::io::Read;
             let client = reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .timeout(COVER_FETCH_TIMEOUT)
                 .build()
                 .map_err(|e| e.to_string())?;
-            let resp = client
+            let mut resp = client
                 .get(&hop_url)
                 .header(reqwest::header::USER_AGENT, lexmechanic_utils::random_ua::random_common_chrome_user_agent())
                 .send()
@@ -273,7 +282,19 @@ async fn fetch_cover_with_revalidated_redirects(start_url: &str) -> Result<(Vec<
                 return Err(format!("upstream returned HTTP {}", status.as_u16()));
             }
             let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-            let bytes = resp.bytes().map_err(|e| e.to_string())?.to_vec();
+            if !is_allowed_cover_content_type(&content_type) {
+                return Err(format!("upstream returned a non-image content type: {content_type}"));
+            }
+            if let Some(len) = resp.content_length() {
+                if len > MAX_COVER_BYTES as u64 {
+                    return Err(format!("upstream cover image exceeds {} MB limit", MAX_COVER_BYTES / (1024 * 1024)));
+                }
+            }
+            let mut bytes = Vec::new();
+            resp.by_ref().take((MAX_COVER_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_COVER_BYTES {
+                return Err(format!("upstream cover image exceeds {} MB limit", MAX_COVER_BYTES / (1024 * 1024)));
+            }
             Ok(HopOutcome::Body(bytes, content_type))
         })
         .await
@@ -576,6 +597,46 @@ mod tests {
         let (_dir, router) = test_app();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cover_proxy_rejects_url_with_embedded_credentials() {
+        let req = Request::builder().method("GET").uri("/metadata/cover-proxy?url=http://user:pass@example.com/cover.jpg").body(Body::empty()).unwrap();
+        let (_dir, router) = test_app();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Also reject embedded credentials introduced on a redirect hop.
+        let site = TestSite::start(HashMap::from([("/redirect", TestRoute::Redirect("http://user:pass@example.com/cover.jpg".to_string()))]));
+        let req = Request::builder().method("GET").uri(format!("/metadata/cover-proxy?url={}", urlencoding_minimal(&site.url("/redirect")))).body(Body::empty()).unwrap();
+        let (_dir, router) = test_app();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cover_proxy_rejects_an_oversized_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let advertised = super::MAX_COVER_BYTES + 1024;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {advertised}\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let url = format!("http://{addr}/huge.jpg");
+        let req = Request::builder().method("GET").uri(format!("/metadata/cover-proxy?url={}", urlencoding_minimal(&url))).body(Body::empty()).unwrap();
+        let (_dir, router) = test_app();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY);
     }
 
     /// Minimal query-string escaping sufficient for a `127.0.0.1:PORT`

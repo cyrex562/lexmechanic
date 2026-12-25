@@ -457,3 +457,18 @@ describe("files and Show in folder", () => {
     expect(invoke).toHaveBeenCalledWith("reveal_book_file", { bookId: 1, fmt: "pdf" });
   });
 });
+
+describe("read-only mode", () => {
+  it("hides write controls and disables metadata inputs while keeping Read and Download", async () => {
+    const { el } = await mountPanel(1, { readonly: true });
+    expect(el.querySelector("[data-action='save']")).toBeNull();
+    expect(el.querySelector("[data-action='revert']")).toBeNull();
+    expect(el.textContent).not.toContain("Replace cover");
+    expect(el.textContent).not.toContain("Add format");
+    expect(el.textContent).not.toContain("Move to Trash");
+    expect(el.textContent).not.toContain("Convert…");
+    expect(el.querySelector<HTMLFieldSetElement>(".meta-fieldset")!.disabled).toBe(true);
+    expect(el.textContent).toContain("Read (PDF)");
+    expect(el.querySelector("a.download")).not.toBeNull();
+  });
+});

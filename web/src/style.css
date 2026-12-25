@@ -495,3 +495,15 @@ a {
   font-size: var(--fs-body);
   margin: 0;
 }
+
+/* Touch screens (e.g. 10" tablets): larger control targets without changing desktop density. */
+@media (pointer: coarse) {
+  :root,
+  :root[data-skin="classic"] {
+    --ctl-h-sm: 30px;
+    --ctl-h: 36px;
+    --ctl-h-lg: 40px;
+    --row-h: 34px;
+    --row-h-lg: 38px;
+  }
+}

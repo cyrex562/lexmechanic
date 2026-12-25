@@ -62,6 +62,11 @@ export interface LibraryAction {
    */
   desktopOnly?: boolean;
   /**
+   * Safe for a read-only remote user (never mutates the library, server
+   * config, or files). Omitted / false means write-capable accounts only.
+   */
+  readOnlySafe?: boolean;
+  /**
    * Three states, deliberately:
    * - `true`  -- rendered in the toolbar *and* offered in the
    *   toolbar-customization settings panel.
@@ -182,11 +187,11 @@ export const LIBRARY_ACTIONS: LibraryAction[] = [
   { id: "find-isbns", label: "Find ISBNs in PDFs…", group: "library", requires: "none", icon: "fts", tooltip: "Read the ISBN off the pages of PDFs that have none and queue it for review" },
   { id: "match-metadata", label: "Match metadata…", group: "library", requires: "none", icon: "fts", tooltip: "Suggest titles, authors, publishers and dates from file names and from Open Library and Google Books (by ISBN), and queue them for review" },
   { id: "map-metadata", label: "Map authors/tags…", group: "library", requires: "none", toolbar: true, icon: "tags", tooltip: "Rewrite authors or tags in bulk" },
-  { id: "browse-annotations", label: "Annotations…", group: "library", requires: "none", toolbar: true, icon: "highlight", tooltip: "Browse highlights and notes" },
-  { id: "pick-random", label: "Random book", group: "library", requires: "none", toolbar: true, icon: "random", tooltip: "Jump to a random book" },
-  { id: "help", label: "Help…", group: "library", requires: "none", toolbar: true, icon: "help", tooltip: "Open the documentation" },
-  { id: "export-catalog", label: "Export catalog…", group: "library", requires: "none", toolbar: true, icon: "catalog", tooltip: "List this library as CSV, EPUB or XML" },
-  { id: "export-library-archive", label: "Export library archive…", group: "library", requires: "none", toolbar: true, icon: "bookshelf", tooltip: "Zip the whole library" },
+  { id: "browse-annotations", label: "Annotations…", group: "library", requires: "none", readOnlySafe: true, toolbar: true, icon: "highlight", tooltip: "Browse highlights and notes" },
+  { id: "pick-random", label: "Random book", group: "library", requires: "none", readOnlySafe: true, toolbar: true, icon: "random", tooltip: "Jump to a random book" },
+  { id: "help", label: "Help…", group: "library", requires: "none", readOnlySafe: true, toolbar: true, icon: "help", tooltip: "Open the documentation" },
+  { id: "export-catalog", label: "Export catalog…", group: "library", requires: "none", readOnlySafe: true, toolbar: true, icon: "catalog", tooltip: "List this library as CSV, EPUB or XML" },
+  { id: "export-library-archive", label: "Export library archive…", group: "library", requires: "none", readOnlySafe: true, toolbar: true, icon: "bookshelf", tooltip: "Zip the whole library" },
   { id: "fetch-news", label: "Fetch news…", group: "library", requires: "none", toolbar: true, primary: true, icon: "news", tooltip: "Download news as a book" },
   { id: "add-books", label: "Add Books…", group: "library", requires: "none", toolbar: true, primary: true, icon: "add_book", tooltip: "Add book files to this library" },
   { id: "add-folder", label: "Add Folder…", group: "library", requires: "none", toolbar: true, primary: true, icon: "tb_folder", tooltip: "Add every book in a folder (type its path; the desktop app has a Browse button)" },
@@ -202,19 +207,19 @@ export const LIBRARY_ACTIONS: LibraryAction[] = [
   { id: "trash", label: "Open Trash…", group: "library", requires: "none", icon: "remove_books", tooltip: "Restore, or permanently delete, books and formats moved to the Trash" },
   { id: "open-library-folder", label: "Open library folder", group: "library", requires: "none", desktopOnly: true, icon: "tb_folder", tooltip: "Show this library's folder in the file browser" },
 
-  { id: "select-mode", label: "Select…", group: "view", requires: "none" },
+  { id: "select-mode", label: "Select…", group: "view", requires: "none", readOnlySafe: true },
   // Marks are the thing selection is not: they survive a new search,
   // so books can be gathered across several queries and acted on
   // together. Session-only, matching upstream.
-  { id: "mark-books", label: "Mark", group: "selection", requires: "selection", icon: "marked", tooltip: "Mark books to gather them across searches" },
-  { id: "show-marked", label: "Show marked", group: "view", requires: "none", toolbar: false },
-  { id: "clear-marks", label: "Clear marks", group: "view", requires: "none", toolbar: false },
+  { id: "mark-books", label: "Mark", group: "selection", requires: "selection", readOnlySafe: true, icon: "marked", tooltip: "Mark books to gather them across searches" },
+  { id: "show-marked", label: "Show marked", group: "view", requires: "none", readOnlySafe: true, toolbar: false },
+  { id: "clear-marks", label: "Clear marks", group: "view", requires: "none", readOnlySafe: true, toolbar: false },
   // `toolbar: false` because both already have dedicated controls --
   // the search box and the Table/Grid switch. They are registry
   // entries so a keyboard shortcut can bind to a real action id
   // rather than needing a catalogue of its own.
-  { id: "focus-search", label: "Search", group: "view", requires: "none", toolbar: false, icon: "search" },
-  { id: "toggle-view", label: "Switch table/grid", group: "view", requires: "none", toolbar: false, icon: "grid" },
+  { id: "focus-search", label: "Search", group: "view", requires: "none", readOnlySafe: true, toolbar: false, icon: "search" },
+  { id: "toggle-view", label: "Switch table/grid", group: "view", requires: "none", readOnlySafe: true, toolbar: false, icon: "grid" },
   { id: "bulk-edit", label: "Bulk edit", group: "selection", requires: "selection", icon: "merge_books", tooltip: "Change a field across every selected book" },
   // Calibre's "Merge book records": the first selected book is the default
   // destination. Needs two books, so it is not offered with one selected.
@@ -229,7 +234,7 @@ export const LIBRARY_ACTIONS: LibraryAction[] = [
   { id: "embed-metadata", label: "Embed metadata in files", group: "selection", requires: "selection", contextMenu: true, icon: "save", tooltip: "Write this library's metadata into the book files themselves" },
   { id: "copy-to-library", label: "Copy to library…", group: "selection", requires: "selection", contextMenu: true, icon: "copy_to_library", tooltip: "Copy or move the selected books into another library" },
 
-  { id: "read", label: "Read", group: "book", requires: "single-selection", contextMenu: true, icon: "view", tooltip: "Open in the built-in reader" },
+  { id: "read", label: "Read", group: "book", requires: "single-selection", readOnlySafe: true, contextMenu: true, icon: "view", tooltip: "Open in the built-in reader" },
   { id: "open-externally", label: "Open externally", group: "book", requires: "single-selection", contextMenu: true, desktopOnly: true, icon: "external-link", tooltip: "Open in the system's default application" },
   // Unpack/repack hand a book to whatever editor the user prefers.
   // Desktop-only: both need a real folder and real filesystem access.
@@ -240,13 +245,13 @@ export const LIBRARY_ACTIONS: LibraryAction[] = [
   { id: "fetch-metadata", label: "Fetch metadata online…", group: "book", requires: "single-selection", contextMenu: true, icon: "download-metadata", tooltip: "Look up metadata and covers online" },
   { id: "convert", label: "Convert…", group: "book", requires: "single-selection", toolbar: true, contextMenu: true, icon: "convert", tooltip: "Convert to another format" },
   { id: "tweak-book", label: "Tweak Book…", group: "book", requires: "single-selection", contextMenu: true, icon: "tweak", tooltip: "Edit the book's files directly" },
-  { id: "quick-view", label: "Quick View…", group: "book", requires: "single-selection", contextMenu: true, icon: "quickview", tooltip: "Peek at this book without leaving the list" },
-  { id: "test-template", label: "Test template…", group: "book", requires: "single-selection", contextMenu: true, icon: "template_funcs", tooltip: "Try a template against a real book" },
+  { id: "quick-view", label: "Quick View…", group: "book", requires: "single-selection", readOnlySafe: true, contextMenu: true, icon: "quickview", tooltip: "Peek at this book without leaving the list" },
+  { id: "test-template", label: "Test template…", group: "book", requires: "single-selection", readOnlySafe: true, contextMenu: true, icon: "template_funcs", tooltip: "Try a template against a real book" },
   { id: "send-email", label: "Send…", group: "book", requires: "single-selection", contextMenu: true, icon: "mail", tooltip: "Email a book to a device or address" },
   { id: "replace-cover", label: "Replace cover…", group: "book", requires: "single-selection", contextMenu: true, icon: "default_cover", tooltip: "Replace the cover image" },
   { id: "open-book-folder", label: "Show in folder", group: "book", requires: "single-selection", contextMenu: true, desktopOnly: true, icon: "tb_folder", tooltip: "Show this book's files in the file browser" },
   { id: "cover-from-pdf", label: "Cover from PDF page 1", group: "book", requires: "single-selection", contextMenu: true, icon: "default_cover", tooltip: "Render the first page of the PDF as the cover" },
-  { id: "similar-books", label: "Similar books", group: "book", requires: "single-selection", contextMenu: true, icon: "similar", tooltip: "Find books like this one" },
+  { id: "similar-books", label: "Similar books", group: "book", requires: "single-selection", readOnlySafe: true, contextMenu: true, icon: "similar", tooltip: "Find books like this one" },
   // Selection-scoped rather than book-scoped: polishing a batch is
   // the normal case, and the engine handles books independently.
   { id: "polish", label: "Polish…", group: "selection", requires: "selection", toolbar: true, icon: "polish", tooltip: "Improve a book without changing its format" },
@@ -265,15 +270,20 @@ export interface ActionContext {
   selectionCount: number;
   /** Whether we are running inside the Tauri desktop app. */
   isDesktop: boolean;
+  /** Whether the signed-in remote account is read-only. */
+  readonly?: boolean;
 }
 
 /**
  * Whether the action can appear at all. A desktop-only action in a
- * browser tab is *unavailable*, not merely disabled -- showing it
- * greyed out would promise something the browser can never deliver.
+ * browser tab, or a write action for a read-only remote user, is
+ * *unavailable*, not merely disabled -- showing it greyed out would
+ * promise something the session can never do.
  */
 export function actionAvailable(action: LibraryAction, ctx: ActionContext): boolean {
-  return !action.desktopOnly || ctx.isDesktop;
+  if (action.desktopOnly && !ctx.isDesktop) return false;
+  if (ctx.readonly && !action.readOnlySafe) return false;
+  return true;
 }
 
 /** Whether the action can be invoked right now. */
@@ -299,7 +309,8 @@ export function actionEnabled(action: LibraryAction, ctx: ActionContext): boolea
  */
 export function refusalText(action: LibraryAction, ctx: ActionContext): string {
   const label = action.label.replace(/…$/, "");
-  if (!actionAvailable(action, ctx)) return `${label} is only available in the desktop app.`;
+  if (action.desktopOnly && !ctx.isDesktop) return `${label} is only available in the desktop app.`;
+  if (ctx.readonly && !action.readOnlySafe) return `${label} is not available for read-only accounts.`;
   switch (action.requires) {
     case "selection":
       return `${label} needs at least one book selected.`;

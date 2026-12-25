@@ -35,6 +35,8 @@ param(
     # Add (or re-add) a login and exit. Prompts for the password; it is never on the command line.
     [string]$AddUser,
     [switch]$ReadOnly,
+    # Server folders allowed in the remote folder browser (repeatable). Empty disables it.
+    [string[]]$BrowseRoot = @(),
     [switch]$SkipBuild,
     [switch]$Stop
 )
@@ -121,6 +123,9 @@ if ($needsLogin -and (Get-Users).Count -eq 0) {
 Stop-TestServer | Out-Null
 
 $serverArgs = @($Library, '--static-dir', $Dist, '--port', $Port)
+foreach ($root in $BrowseRoot) {
+    if ($root -and $root.Trim()) { $serverArgs += @('--browse-root', $root.Trim()) }
+}
 switch ($Mode) {
     'Local' { $serverArgs += @('--listen-on', '127.0.0.1') }
     'Tailscale' {

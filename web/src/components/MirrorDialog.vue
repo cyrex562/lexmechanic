@@ -6,13 +6,14 @@
 
 import { confirmDialog } from "./dialogs/confirm";
 import Dialog from "./Dialog.vue";
-import { computed, onMounted, watch } from "vue";
+import ServerFolderBrowser from "./ServerFolderBrowser.vue";
+import { computed, onMounted, ref, watch } from "vue";
 
 import { cancelLibraryJob } from "../library/api";
 import type { MirrorAction } from "../library/api";
 import { conflictText, conflictsNote, describePlan, needsConfirmation, describeReport, describeScope, describeTarget, draftProblem, formatBytes, listIsPartial, MODE_LABELS, networkNote, reachableLabel, type MirrorController } from "../library/mirror";
 
-const props = withDefaults(defineProps<{ controller: MirrorController; selectedIds: number[]; /** The books the list shows now, when a search or filter is active. */ searchIds?: number[]; searchActive?: boolean }>(), { searchIds: () => [], searchActive: false });
+const props = withDefaults(defineProps<{ controller: MirrorController; selectedIds: number[]; /** The books the list shows now, when a search or filter is active. */ searchIds?: number[]; searchActive?: boolean; canBrowseFs?: boolean }>(), { searchIds: () => [], searchActive: false, canBrowseFs: false });
 const emit = defineEmits<{ close: [] }>();
 
 const c = props.controller;
@@ -62,7 +63,19 @@ function cancelRun() {
   if (state.jobId !== null) void cancelLibraryJob(state.jobId);
 }
 
-const canBrowse = computed(() => c.canBrowse());
+const browseOpen = ref(false);
+const canBrowse = computed(() => c.canBrowse() || props.canBrowseFs);
+
+function browseTarget() {
+  if (c.canBrowse()) void c.browse();
+  else if (props.canBrowseFs) browseOpen.value = true;
+}
+
+function onServerFolderPicked(path: string) {
+  state.draft.target = path;
+  c.edited();
+  browseOpen.value = false;
+}
 </script>
 
 <template>
@@ -99,10 +112,11 @@ const canBrowse = computed(() => c.canBrowse());
       Folder to put the copy in
       <span class="row">
         <input v-model="state.draft.target" type="text" :disabled="busy" data-testid="target" spellcheck="false" placeholder="D:\Library or \\nas\share\Library" />
-        <button v-if="canBrowse" type="button" :disabled="busy" data-testid="browse" @click="c.browse()">Browse…</button>
+        <button v-if="canBrowse" type="button" :disabled="busy" data-testid="browse" @click="browseTarget">Browse…</button>
       </span>
       <span class="hint">An empty or new folder, or one an earlier copy made. Not inside the library.</span>
     </label>
+    <ServerFolderBrowser v-if="browseOpen" title="Choose destination folder" :initial-path="state.draft.target" @close="browseOpen = false" @select="onServerFolderPicked" />
 
     <fieldset v-if="isTravel" class="mirror-scope" :disabled="busy">
       <legend>Which books</legend>

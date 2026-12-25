@@ -485,3 +485,22 @@ describe("Show in folder", () => {
     expect(a.desktopOnly).toBe(true);
   });
 });
+
+describe("read-only remote accounts", () => {
+  const READONLY_BROWSER: ActionContext = { selectionCount: 1, isDesktop: false, readonly: true };
+
+  it("hides write actions and keeps read/view actions available", () => {
+    for (const id of ["read", "quick-view", "similar-books", "test-template", "browse-annotations", "pick-random", "help", "export-catalog", "export-library-archive", "select-mode", "mark-books"] as const) {
+      expect(actionAvailable(action(id), READONLY_BROWSER), `${id} should remain available`).toBe(true);
+    }
+    for (const id of ["add-books", "add-folder", "edit-metadata", "bulk-edit", "delete-book", "trash", "find-duplicates", "review-queue", "organize-files", "export-copy", "save-to-disk", "convert", "replace-cover", "fetch-metadata", "polish", "tweak-book"] as const) {
+      expect(actionAvailable(action(id), READONLY_BROWSER), `${id} must be hidden for read-only users`).toBe(false);
+      expect(actionEnabled(action(id), READONLY_BROWSER), `${id} must be disabled for read-only users`).toBe(false);
+    }
+  });
+
+  it("explains read-only refusal cleanly", () => {
+    expect(refusalText(action("delete-book"), READONLY_BROWSER)).toBe("Move to Trash is not available for read-only accounts.");
+    expect(refusalText(action("add-folder"), READONLY_BROWSER)).toBe("Add Folder is not available for read-only accounts.");
+  });
+});

@@ -168,6 +168,7 @@ pub mod auth;
 pub mod bonjour;
 pub mod books;
 pub mod books_cache;
+pub mod browse_fs;
 pub mod catalog;
 pub mod cdb;
 pub mod check_library;
@@ -408,6 +409,8 @@ pub fn router(state: AppState) -> axum::Router {
         .route("/plugins/remove/{name}", post(plugins::remove))
         .route("/plugins/set-enabled/{name}", post(plugins::set_enabled))
         .route("/metadata/cover-proxy", get(metadata_search::cover_proxy))
+        .route("/fs/roots", get(browse_fs::roots))
+        .route("/fs/list", get(browse_fs::list))
         .route("/library/export/{library_id}", get(library_export::export))
         .route("/email-account", get(share::get_email_account).post(share::save_email_account))
         .route("/share/email", post(share::share_email))

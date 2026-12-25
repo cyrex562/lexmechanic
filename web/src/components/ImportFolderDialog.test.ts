@@ -5,12 +5,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import ImportFolderDialog from "./ImportFolderDialog.vue";
 
-const api = vi.hoisted(() => ({ importFolder: vi.fn() }));
+const api = vi.hoisted(() => ({ importFolder: vi.fn(), fetchBrowseList: vi.fn() }));
 
 vi.mock("../library/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../library/api")>()),
   importFolder: api.importFolder,
   fetchAbsorbable: async () => ({ libraries: [], conclusive: true }),
+}));
+vi.mock("../library/browseFs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../library/browseFs")>()),
+  fetchBrowseList: api.fetchBrowseList,
 }));
 
 let app: App | null = null;
@@ -22,6 +26,7 @@ afterEach(() => {
   app = null;
   host = null;
   api.importFolder.mockReset();
+  api.fetchBrowseList.mockReset();
 });
 
 async function settle() {
@@ -31,10 +36,10 @@ async function settle() {
   }
 }
 
-async function mount() {
+async function mount(props: Record<string, unknown> = { initialSource: "D:\\Books" }) {
   host = document.createElement("div");
   document.body.appendChild(host);
-  app = createApp(ImportFolderDialog, { initialSource: "D:\\Books" });
+  app = createApp(ImportFolderDialog, props);
   app.mount(host);
   await settle();
 }
@@ -65,5 +70,22 @@ describe("the Add folder dialog's layout choice", () => {
     document.body.querySelector<HTMLButtonElement>("button.primary")!.click();
     await settle();
     expect(api.importFolder.mock.calls[0][0]).toMatchObject({ keep_structure: false });
+  });
+
+  it("offers the server folder browser in browser mode when allowed browse roots are configured", async () => {
+    api.fetchBrowseList.mockResolvedValue({
+      current: "D:\\Books\\Inbox",
+      parent: "D:\\Books",
+      entries: [],
+      truncated: false,
+    });
+    await mount({ canBrowseFs: true });
+    const browse = document.body.querySelector<HTMLButtonElement>("[data-testid=browse]")!;
+    expect(browse).not.toBeNull();
+    browse.click();
+    await settle();
+    document.body.querySelector<HTMLButtonElement>("[data-testid=sfb-choose]")!.click();
+    await settle();
+    expect(document.body.querySelector<HTMLInputElement>("input[placeholder*='D:\\\\Books\\\\Inbox']")!.value).toBe("D:\\Books\\Inbox");
   });
 });

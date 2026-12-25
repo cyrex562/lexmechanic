@@ -898,6 +898,11 @@ pub async fn library_info(State(state): State<AppState>, user: Option<Extension<
             (Some(Extension(AuthenticatedUser(name))), Some(gate)) => serde_json::json!({ "name": name, "readonly": gate.users.is_readonly(name) }),
             _ => Value::Null,
         },
+        // Whether server-side folder browsing (`GET /fs/roots`, `GET /fs/list`)
+        // is enabled for this caller: requires at least one `--browse-root` and
+        // a non-readonly caller.
+        "can_browse_fs": crate::browse_fs::has_configured_roots(&state.opts)
+            && !matches!((&user, &state.auth), (Some(Extension(AuthenticatedUser(name))), Some(gate)) if gate.users.is_readonly(name)),
     }))
 }
 

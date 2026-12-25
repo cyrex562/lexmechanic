@@ -201,4 +201,11 @@ watch(() => [props.x, props.y, props.entries], reposition, { flush: "post" });
   opacity: 0.6;
 }
 
+@media (pointer: coarse) {
+  .item {
+    min-height: 36px;
+    padding: 0.45rem 0.85rem;
+  }
+}
+
 </style>
