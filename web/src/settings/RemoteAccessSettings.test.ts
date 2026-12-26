@@ -10,7 +10,7 @@ import { enableBlocker, remoteUrl, serveCommand, statusLine, type RemoteAccessSe
 const OFF: Settings = { enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", browse_roots: [], last_error: null };
 
 function statusFor(settings: Settings, extra: Partial<RemoteAccessStatus> = {}): RemoteAccessStatus {
-  return { settings, running_port: 41234, listening: true, active: false, user_count: 0, serve_command: serveCommand(settings.port), url: remoteUrl(settings), ...extra };
+  return { settings, running_port: 41234, listening: true, active: false, user_count: 0, serve_command: serveCommand(settings.port), url: remoteUrl(settings), library_path: "D:\\Library", ...extra };
 }
 
 let app: App | null = null;
@@ -165,6 +165,7 @@ describe("the settings section", () => {
     tailscaleName = "box.tail1234.ts.net";
     users = [{ name: "alice", readonly: false }];
     const el = await mount();
+    expect(q(el, "remote-library-root").textContent).toContain("D:\\Library");
     expect(q(el, "remote-no-roots")).not.toBeNull();
 
     // Pick via native dialog.

@@ -139,12 +139,15 @@ impl RemoteAccess {
     }
 
     /// The flags that go on the server's command line, after the library, `--static-dir`
-    /// and `--port`. `userdb` is the app's own login database.
+    /// and `--port`. `userdb` is the app's own login database; `library_path` is the
+    /// library opened in the desktop app, which is always included as an allowed
+    /// `--browse-root` when remote access is enabled so remote browsing follows
+    /// whichever library the desktop app has open.
     ///
     /// `--local-owner` and `--userdb` are always passed: the first is what lets the app's
     /// own window in without a login whether or not remote access is on, the second means
     /// the logins are the app's, not whichever library happens to be open.
-    pub fn server_flags(&self, userdb: &Path) -> Vec<String> {
+    pub fn server_flags(&self, userdb: &Path, library_path: &Path) -> Vec<String> {
         let mut flags = vec!["--local-owner".to_string(), "--userdb".to_string(), userdb.to_string_lossy().into_owned()];
         if !self.enabled {
             return flags;
@@ -154,9 +157,24 @@ impl RemoteAccess {
             flags.push("--trusted-host".to_string());
             flags.push(self.trusted_host.clone());
         }
+        let mut seen = std::collections::HashSet::new();
+        let norm_key = |s: &str| {
+            let trimmed = s.trim();
+            if cfg!(windows) {
+                trimmed.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+            } else {
+                trimmed.trim_end_matches('/').to_string()
+            }
+        };
+        let lib = library_path.to_string_lossy();
+        let lib_trimmed = lib.trim();
+        if !lib_trimmed.is_empty() && seen.insert(norm_key(lib_trimmed)) {
+            flags.push("--browse-root".to_string());
+            flags.push(lib_trimmed.to_string());
+        }
         for root in &self.browse_roots {
             let trimmed = root.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && seen.insert(norm_key(trimmed)) {
                 flags.push("--browse-root".to_string());
                 flags.push(trimmed.to_string());
             }
@@ -312,15 +330,16 @@ mod tests {
 
     #[test]
     fn disabled_remote_access_only_marks_the_window_as_the_owner() {
-        let flags = RemoteAccess::default().server_flags(Path::new("/cfg/users.sqlite"));
+        let flags = RemoteAccess::default().server_flags(Path::new("/cfg/users.sqlite"), Path::new("/srv/lib"));
         assert_eq!(flags, ["--local-owner", "--userdb", "/cfg/users.sqlite"]);
     }
 
     #[test]
     fn tailscale_mode_names_the_host_turns_login_on_and_stays_on_loopback() {
         let ra = enabled(MODE_TAILSCALE);
-        let flags = ra.server_flags(Path::new("/cfg/users.sqlite"));
+        let flags = ra.server_flags(Path::new("/cfg/users.sqlite"), Path::new("/srv/lib"));
         assert!(flags.windows(2).any(|w| w == ["--trusted-host", "box.tailnet.ts.net"]));
+        assert!(flags.windows(2).any(|w| w == ["--browse-root", "/srv/lib"]));
         assert!(flags.contains(&"--auth".to_string()) && flags.contains(&"--local-owner".to_string()));
         assert_eq!(ra.listen_address(), "127.0.0.1");
         assert_eq!(ra.port, 8080);
@@ -368,18 +387,20 @@ mod tests {
 
     #[test]
     fn browse_roots_are_validated_deduplicated_and_passed_to_server() {
+        let lib = if cfg!(windows) { r"C:\Books\Library" } else { "/srv/books/library" };
         let root_a = if cfg!(windows) { r"C:\Books\Inbox" } else { "/srv/books/inbox" };
         let root_b = if cfg!(windows) { r"D:\Exports" } else { "/srv/exports" };
         let ra = RemoteAccess {
-            browse_roots: vec![format!("  {root_a}  "), "".to_string(), root_a.to_string(), root_b.to_string()],
+            browse_roots: vec![format!("  {root_a}  "), "".to_string(), lib.to_string(), root_a.to_string(), root_b.to_string()],
             ..enabled(MODE_TAILSCALE)
         }
         .validated()
         .unwrap();
-        assert_eq!(ra.browse_roots, vec![root_a, root_b]);
-        let flags = ra.server_flags(Path::new("/cfg/users.sqlite"));
-        assert!(flags.windows(2).any(|w| w == ["--browse-root", root_a]));
-        assert!(flags.windows(2).any(|w| w == ["--browse-root", root_b]));
+        assert_eq!(ra.browse_roots, vec![root_a, lib, root_b]);
+        let flags = ra.server_flags(Path::new("/cfg/users.sqlite"), Path::new(lib));
+        let roots: Vec<&str> = flags.windows(2).filter(|w| w[0] == "--browse-root").map(|w| w[1].as_str()).collect();
+        // Open library leads, deduplicated against any matching extra root.
+        assert_eq!(roots, vec![lib, root_a, root_b]);
 
         // Relative paths and `..` are rejected.
         assert!(RemoteAccess { browse_roots: vec!["relative/dir".into()], ..enabled(MODE_TAILSCALE) }.validated().is_err());

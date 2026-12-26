@@ -207,9 +207,12 @@ onMounted(load);
       <div class="remote-browse-roots" data-testid="remote-browse-roots">
         <h4>Allowed folders for remote browsing</h4>
         <p class="hint">
-          Remote browsers can browse inside these folders when using Add folder, Export a copy, Save to disk, or installing a plugin. Leave empty to disable remote folder browsing (read-only accounts can never browse folders).
+          Remote browsers can browse inside the library folder opened in this desktop app (and any additional folders listed below) when using Add folder, Export a copy, Save to disk, or installing a plugin. Read-only accounts can never browse folders.
         </p>
-        <p v-if="form.browse_roots.length === 0" class="hint" data-testid="remote-no-roots">No folders allowed yet — remote folder browsing is disabled.</p>
+        <p v-if="status?.library_path" class="hint" data-testid="remote-library-root">
+          Opened library (included automatically): <code>{{ status.library_path }}</code>
+        </p>
+        <p v-if="form.browse_roots.length === 0" class="hint" data-testid="remote-no-roots">No additional folders configured — remote browsing uses the opened library folder.</p>
         <ul v-else class="remote-roots-list" data-testid="remote-roots-list">
           <li v-for="(root, idx) in form.browse_roots" :key="root" :data-root="root">
             <code class="remote-root-path">{{ root }}</code>
