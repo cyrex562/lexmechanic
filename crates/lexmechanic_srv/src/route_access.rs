@@ -89,6 +89,13 @@ pub const READ_ROUTES: &[(&str, &str)] = &[
 pub const WRITE_ROUTES: &[(&str, &str)] = &[
     ("GET", "/conversion/status/{job_id}"),
     ("GET", "/news/status/{job_id}"),
+    // Cover proxy asks this server to make an outbound HTTP fetch on the caller's
+    // behalf, and is only used when editing a book's metadata/cover.
+    ("GET", "/metadata/cover-proxy"),
+    // Server folder browsing enumerates configured server directories for
+    // write workflows (import, export, save-to-disk, plugin install).
+    ("GET", "/fs/roots"),
+    ("GET", "/fs/list"),
     ("POST", "/plugins/inspect"),
     ("POST", "/vl/set/{name}"),
     ("POST", "/vl/delete/{name}"),
@@ -398,6 +405,9 @@ mod tests {
         for m in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
             assert!(!allowed_for_read_only(&m, "/conversion/status/7"), "{m}");
             assert!(!allowed_for_read_only(&m, "/news/status/7"), "{m}");
+            assert!(!allowed_for_read_only(&m, "/metadata/cover-proxy"), "{m}");
+            assert!(!allowed_for_read_only(&m, "/fs/roots"), "{m}");
+            assert!(!allowed_for_read_only(&m, "/fs/list"), "{m}");
         }
         assert!(!allowed_for_read_only(&Method::POST, "/cdb/cmd/list/0"));
         assert!(!allowed_for_read_only(&Method::POST, "/plugins/inspect"), "it opens a server path the caller names");

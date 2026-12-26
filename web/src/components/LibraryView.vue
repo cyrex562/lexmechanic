@@ -216,7 +216,7 @@ function rememberSort(): Promise<void> {
  * virtual library lived in a separate "Manage lists" dialog with no
  * relationship to the control that applies one. The menu carries both.
  */
-const vlMenuEntries = computed(() => vlMenuItems(Object.keys(virtualLibraries.value), vl.value, activeQuery.value));
+const vlMenuEntries = computed(() => vlMenuItems(Object.keys(virtualLibraries.value), vl.value, activeQuery.value, isReadOnly.value));
 
 const vlMenu = ref<{ x: number; y: number } | null>(null);
 
@@ -270,7 +270,7 @@ const vlLabel = computed(() => vl.value || "All books");
  * label, which is the standard workaround for a select that acts like
  * a menu -- and a sign it should have been a menu.
  */
-const savedMenuEntries = computed(() => savedMenuItems(Object.keys(savedSearches.value), activeQuery.value));
+const savedMenuEntries = computed(() => savedMenuItems(Object.keys(savedSearches.value), activeQuery.value, isReadOnly.value));
 
 const savedMenu = ref<{ x: number; y: number } | null>(null);
 
@@ -1017,7 +1017,7 @@ async function onImported() {
 // What the library says about itself, and the banners and prompts that hang off
 // it (../library/useLibraryInfo.ts).
 const {
-  libraryName, libraryPath, copyTargets, currentUser, banner, bannerDismissed,
+  libraryName, libraryPath, copyTargets, currentUser, canBrowseFs, banner, bannerDismissed,
   changeLogWarning, changeLogRepairBusy, changeLogRepairError, refreshChangeLogStatus, repairChangeLogNow,
   loadLibraryInfo, markRowsReady,
   untracked, scanPromptDismissed, promptScanBusy, promptScanProgress, promptScanSummary, promptScanError, scanFromPrompt, stopPromptScan, dismissScanPrompt, closeScanResult,
@@ -1182,9 +1182,12 @@ const HIDDEN_IN_FTS_MODE: ReadonlySet<LibraryActionId> = new Set<LibraryActionId
   "save-to-disk",
 ]);
 
+const isReadOnly = computed(() => currentUser.value?.readonly === true);
+
 const actionContext = computed<ActionContext>(() => ({
   selectionCount: selectedIds.value.size > 0 ? selectedIds.value.size : selectMode.value ? 0 : selectedBookId.value !== null ? 1 : 0,
   isDesktop: isTauri(),
+  readonly: isReadOnly.value,
 }));
 
 /**
@@ -1266,11 +1269,28 @@ const toolbarActions = computed<LibraryAction[]>(() =>
  */
 const toolbarItems = computed(() => {
   const shown = new Set(toolbarActions.value.map((a) => a.id));
-  return TOOLBAR_LAYOUT.filter((item) => {
+  const kept = TOOLBAR_LAYOUT.filter((item) => {
     if (item.kind === "overflow") return toolbarOverflowIds().some((id) => shown.has(id));
-    if (!("id" in item) || item.kind === "menu") return true;
+    if (item.kind === "menu") {
+      return item.menu.some((e) => (e === "$recent-libraries" ? isTauri() : e !== "-" && !e.startsWith("$") && shown.has(e as LibraryActionId)));
+    }
+    if (!("id" in item)) return true;
     return shown.has(item.id);
   });
+  // Collapse orphan separators (leading, consecutive, trailing, or directly next to the spring).
+  const out: ToolbarItem[] = [];
+  for (const item of kept) {
+    if (item.kind === "separator") {
+      const prev = out[out.length - 1];
+      if (!prev || prev.kind === "separator" || prev.kind === "spring") continue;
+    }
+    if (item.kind === "spring" && out[out.length - 1]?.kind === "separator") {
+      out.pop();
+    }
+    out.push(item);
+  }
+  while (out[out.length - 1]?.kind === "separator") out.pop();
+  return out;
 });
 
 /** Resolves a slot id to its registry entry. */
@@ -1481,7 +1501,7 @@ function runAction(id: LibraryActionId, quiet = false) {
 const searchInput = ref<HTMLInputElement | null>(null);
 const keyboard = useLibraryKeyboard({
   runAction: (id) => runAction(id, true),
-  deleteSelectedBooks: () => void deleteSelectedBooks(),
+  deleteSelectedBooks: () => runAction("delete-book", true),
   focusSearch: () => {
     searchInput.value?.focus();
     searchInput.value?.select();
@@ -1558,6 +1578,7 @@ function openContextMenu(payload: { bookId: number; x: number; y: number }) {
 }
 
 async function deleteSelectedBooks() {
+  if (isReadOnly.value) return;
   const ids = scope.ids.value;
   if (ids.length === 0) return;
   // The rows `ensureLoaded` returns are the answer: the cache is capped and may have evicted some.
@@ -1867,7 +1888,7 @@ function onHelpRun(id: LibraryActionId) {
           <AppIcon name="search" :size="15" class="in-field-icon" />
         </button>
       </form>
-      <button v-if="!ftsMode && activeQuery.trim()" type="button" class="save-search" data-testid="save-search" title="Keep this search under a name, to run again from the saved searches menu" @click="saveCurrentSearch">Save this search…</button>
+      <button v-if="!ftsMode && !isReadOnly && activeQuery.trim()" type="button" class="save-search" data-testid="save-search" title="Keep this search under a name, to run again from the saved searches menu" @click="saveCurrentSearch">Save this search…</button>
 
       <template v-if="!ftsMode">
         <!--
@@ -1919,7 +1940,7 @@ function onHelpRun(id: LibraryActionId) {
     </div>
 
     <!-- The change log missed changes the database has: a rebuild from it would lose them. Repair appends them. -->
-    <div v-if="changeLogWarning" class="storage-banner warning change-log-banner" role="alert">
+    <div v-if="changeLogWarning && !isReadOnly" class="storage-banner warning change-log-banner" role="alert">
       <span class="storage-banner-text">
         <strong>{{ changeLogWarning.text }}</strong>
         <template v-if="changeLogRepairError"> Repair failed: {{ changeLogRepairError }}</template>
@@ -1932,7 +1953,7 @@ function onHelpRun(id: LibraryActionId) {
       A folder somebody filled is not scanned just by being opened. Ask, say
       how many, and let the user decide: on a share a scan takes long.
     -->
-    <div v-if="shouldPrompt(untracked, scanPromptDismissed) || promptScanBusy || promptScanSummary || promptScanError" class="storage-banner scan-prompt" role="status">
+    <div v-if="!isReadOnly && (shouldPrompt(untracked, scanPromptDismissed) || promptScanBusy || promptScanSummary || promptScanError)" class="storage-banner scan-prompt" role="status">
       <span class="storage-banner-text">
         <template v-if="promptScanBusy"><strong>Scanning.</strong> {{ promptScanProgress ?? "Starting…" }}</template>
         <template v-else-if="promptScanError"><strong>Scan failed.</strong> {{ promptScanError }}</template>
@@ -1949,7 +1970,7 @@ function onHelpRun(id: LibraryActionId) {
       <button v-else type="button" class="storage-banner-close" title="Dismiss" aria-label="Dismiss" @click="closeScanResult">×</button>
     </div>
 
-    <div v-if="interruptedJob" class="storage-banner scan-prompt" role="status">
+    <div v-if="interruptedJob && !isReadOnly" class="storage-banner scan-prompt" role="status">
       <span class="storage-banner-text">
         <template v-if="resumeBusy"><strong>Resuming.</strong> {{ resumeProgress ?? "Starting…" }}</template>
         <template v-else-if="resumeError"><strong>Could not resume.</strong> {{ resumeError }}</template>
@@ -1967,7 +1988,7 @@ function onHelpRun(id: LibraryActionId) {
       <!-- Behind a drawer: a click outside it closes it, and the list behind no longer looks active. -->
       <div v-if="narrow && drawer" class="drawer-backdrop" data-testid="drawer-backdrop" @click="drawer = null"></div>
       <template v-if="sidebarShown">
-        <CategoryBrowser class="sidebar" :class="{ 'sidebar-drawer': narrow }" :virtual-library="vl" :data-drawer="narrow ? 'sidebar' : undefined" :tabindex="narrow ? -1 : undefined" :style="{ width: sidebarWidth + 'px' }" :selected-ids="renameScope" :refresh-key="categoriesRefresh" @select="onCategorySelect" @view-note="openNote" @renamed="onCategoryRenamed" @folders-changed="onFoldersChanged" />
+        <CategoryBrowser class="sidebar" :class="{ 'sidebar-drawer': narrow }" :virtual-library="vl" :readonly="isReadOnly" :data-drawer="narrow ? 'sidebar' : undefined" :tabindex="narrow ? -1 : undefined" :style="{ width: sidebarWidth + 'px' }" :selected-ids="renameScope" :refresh-key="categoriesRefresh" @select="onCategorySelect" @view-note="openNote" @renamed="onCategoryRenamed" @folders-changed="onFoldersChanged" />
         <div
           v-if="!narrow"
           class="splitter"
@@ -1982,7 +2003,7 @@ function onHelpRun(id: LibraryActionId) {
         <p v-if="ftsError" class="error">{{ ftsError }}</p>
         <div v-else-if="ftsNotEnabled" class="fts-enable">
           <p>Full-text search is not enabled on this library yet.</p>
-          <button type="button" :disabled="ftsEnabling" @click="enableFts">
+          <button v-if="!isReadOnly" type="button" :disabled="ftsEnabling" @click="enableFts">
             {{ ftsEnabling ? "Enabling…" : "Enable full-text search" }}
           </button>
         </div>
@@ -2020,8 +2041,8 @@ function onHelpRun(id: LibraryActionId) {
         <p v-else-if="emptyKind === 'loading'" class="status">Loading…</p>
         <div v-else-if="emptyKind === 'empty-library'" class="empty-state" data-testid="empty-library">
           <h3>This library has no books yet</h3>
-          <p class="hint">Add book files, or a whole folder of them. Duplicates are found afterwards.</p>
-          <div class="empty-actions">
+          <p class="hint">{{ isReadOnly ? "Books added to this library will appear here." : "Add book files, or a whole folder of them. Duplicates are found afterwards." }}</p>
+          <div v-if="!isReadOnly" class="empty-actions">
             <button type="button" class="primary" data-testid="empty-add-books" @click="runAction('add-books')">Add books…</button>
             <button type="button" data-testid="empty-add-folder" @click="runAction('add-folder')">Add folder…</button>
           </div>
@@ -2050,7 +2071,7 @@ function onHelpRun(id: LibraryActionId) {
           :sort="sort"
           :sort-order="sortOrder"
           :reset-key="win.resetCount.value"
-          :commit="commitEdit"
+          :commit="isReadOnly ? undefined : commitEdit"
           @select="selectOne"
           @toggle-selected="toggleSelected"
           @range-select="rangeSelect"
@@ -2111,6 +2132,7 @@ function onHelpRun(id: LibraryActionId) {
             :book-id="selectedBookId"
             :pending-action="pendingBookAction"
             :refresh-key="detailsRefresh"
+            :readonly="isReadOnly"
             docked
             @close="setPanel('details', false)"
             @updated="onDetailsUpdated"
@@ -2165,7 +2187,7 @@ function onHelpRun(id: LibraryActionId) {
 
     <TrashDialog v-if="trashOpen" @close="trashOpen = false" @changed="onTrashChanged" />
 
-    <ImportFolderDialog v-if="importOpen" @close="importOpen = false" @imported="onImported" />
+    <ImportFolderDialog v-if="importOpen" :can-browse-fs="canBrowseFs" @close="importOpen = false" @imported="onImported" />
 
     <PolishDialog v-if="polishOpen && polishScope.length" :book-ids="polishScope" @close="polishOpen = false" @done="onPolished" />
 
@@ -2183,7 +2205,7 @@ function onHelpRun(id: LibraryActionId) {
 
     <ContextMenu v-if="savedMenu" :x="savedMenu.x" :y="savedMenu.y" :entries="savedMenuEntries" @choose="onSavedMenuChoose" @close="savedMenu = null" />
 
-    <NoteEditor v-if="noteTarget" :field="noteTarget.field" :item-name="noteTarget.itemName" @close="noteTarget = null" />
+    <NoteEditor v-if="noteTarget" :field="noteTarget.field" :item-name="noteTarget.itemName" :readonly="isReadOnly" @close="noteTarget = null" />
 
     <ManageListsDialog v-if="manageOpen" :virtual-libraries="virtualLibraries" :saved-searches="savedSearches" :query="activeQuery" @close="manageOpen = false" @changed="loadMetadata" @virtual-library-deleted="onVirtualLibraryDeleted" />
 
@@ -2207,7 +2229,7 @@ function onHelpRun(id: LibraryActionId) {
 
     <ResolveDialog v-if="duplicatesOpen && resolveOpen" :store="dupStore" :controller="resolveController" @close="resolveOpen = false" @changed="onDuplicatesChanged" />
     <CompareDuplicates v-if="compareController.state.open" :controller="compareController" @close="compareController.close()" />
-    <MirrorDialog v-if="mirrorOpen" :controller="mirrorController" :selected-ids="organizeSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" @close="mirrorOpen = false" />
+    <MirrorDialog v-if="mirrorOpen" :controller="mirrorController" :selected-ids="organizeSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" :can-browse-fs="canBrowseFs" @close="mirrorOpen = false" />
     <NamingDialog v-if="namingOpen" :controller="namingController" :sample-ids="namingSampleIds" :selected-count="organizeSelection.length" @close="namingOpen = false" @apply="applyNaming" />
     <OrganizeDialog v-if="organizeOpen" :controller="organizeController" :selected-ids="organizeSelection" :search-ids="searchScopeIds" :search-active="searchScopeActive" @close="organizeOpen = false" @changed="onDuplicatesChanged" />
     <ReviewQueueDialog v-if="reviewOpen" :controller="reviewController" :selected-ids="scope.ids.value" :search-ids="searchScopeIds" :search-active="searchScopeActive" :start-finder="reviewStartFinder" :start-matcher="reviewStartMatcher" @close="reviewOpen = false" />
@@ -2221,7 +2243,7 @@ function onHelpRun(id: LibraryActionId) {
 
     <EmbedMetadataDialog v-if="embedOpen" :ids="renameScope" @close="embedOpen = false" @embedded="runSearch" />
 
-    <SaveToDiskDialog v-if="saveToDiskOpen" :ids="renameScope" @close="saveToDiskOpen = false" />
+    <SaveToDiskDialog v-if="saveToDiskOpen" :ids="renameScope" :can-browse-fs="canBrowseFs" @close="saveToDiskOpen = false" />
 
     <NewsDialog :open="newsOpen" @close="newsOpen = false" @changed="libraryChanged" />
 

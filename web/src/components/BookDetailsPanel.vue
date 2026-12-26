@@ -48,6 +48,8 @@ const props = defineProps<{
   pendingAction?: { id: string; nonce: number } | null;
   /** Bumped when the book was changed elsewhere (an in-place edit in the list). */
   refreshKey?: number;
+  /** Signed in as a read-only remote user: view/download/read only, no edits. */
+  readonly?: boolean;
 }>();
 const emit = defineEmits<{ close: []; updated: []; deleted: [bookId: number]; "open-book": [bookId: number]; "step-book": [delta: number] }>();
 const router = useRouter();
@@ -1128,6 +1130,7 @@ const readOnlyCustomValues = computed(() => {
 // is better than a crash. The menu itself only offers ids the view
 // declares as handled, so this should not happen in practice.
 function performAction(id: string) {
+  if (props.readonly && !["read", "quick-view", "test-template"].includes(id)) return;
   switch (id) {
     case "read":
       read();
@@ -1211,7 +1214,7 @@ watch(
             <img v-if="!coverFailed" :src="coverSrc" :alt="`Cover of ${book.title}`" class="cover" @error="coverFailed = true" />
             <span v-else class="cover cover-missing" role="img" :aria-label="`${book.title} has no cover`">No cover</span>
           </button>
-          <div class="row">
+          <div v-if="!readonly" class="row">
             <button type="button" class="edit" @click="coverInput?.click()">Replace cover…</button>
             <button v-if="canCoverFromPdf" type="button" class="edit" :disabled="saving" title="Render the first page of the PDF as the cover" @click="coverFromPdf">Cover from page 1</button>
             <input ref="coverInput" type="file" accept="image/jpeg,image/png" class="hidden-file-input" @change="replaceCover" />
@@ -1243,8 +1246,8 @@ watch(
 
         <CollapsibleSection id="metadata" title="Metadata" :open="sections.metadata" @toggle="toggle('metadata')">
           <template #head><span v-if="dirty" class="dirty-mark">unsaved</span></template>
-          <form class="meta-form" @submit.prevent="saveEdits">
-            <div class="fields">
+          <form class="meta-form" @submit.prevent="!readonly && saveEdits()">
+            <fieldset class="fields meta-fieldset" :disabled="readonly">
               <label>Title <input v-model="form.title" data-field="title" required /></label>
               <label>Authors <AutocompleteInput v-model="form.authors" data-field="authors" field="authors" separator="&" placeholder="e.g. Jane Doe & John Smith" /></label>
               <label>Series <AutocompleteInput v-model="form.series" data-field="series" field="series" /></label>
@@ -1269,9 +1272,9 @@ watch(
                   <input v-else v-model="form.custom[field.label]" :data-field="field.label" />
                 </label>
               </template>
-            </div>
+            </fieldset>
             <p v-if="saveError" class="error">{{ saveError }}</p>
-            <div class="row">
+            <div v-if="!readonly" class="row">
               <button type="submit" class="read primary" data-action="save" :disabled="saving || !dirty">{{ saving ? "Saving…" : "Save" }}</button>
               <button type="button" class="edit" data-action="revert" :disabled="saving || !dirty" @click="revert">Revert</button>
               <button type="button" class="edit" @click="fetchMetadataOpen = true">Fetch metadata online…</button>
@@ -1294,7 +1297,7 @@ watch(
                 <button v-if="desktop" type="button" class="edit small" data-action="show-in-folder" title="Show this file in the file manager" @click="revealFile(fmt)">Show in folder</button>
                 <button v-if="desktop" type="button" class="edit small" :disabled="openingExternally" @click="openFormat(fmt)">Open</button>
                 <a :href="url" class="download small" :download="`${book.title}.${fmt}`">Download</a>
-                <button type="button" class="format-chip-remove" :disabled="formatBusy" :aria-label="`Remove ${fmt.toUpperCase()}`" title="Remove this format" @click="removeFormatClick(fmt)">✕</button>
+                <button v-if="!readonly" type="button" class="format-chip-remove" :disabled="formatBusy" :aria-label="`Remove ${fmt.toUpperCase()}`" title="Remove this format" @click="removeFormatClick(fmt)">✕</button>
               </span>
               <span v-if="locationOf(fmt)" class="file-path" data-testid="file-path">
                 <code class="path-text" :title="locationOf(fmt)">{{ locationOf(fmt) }}</code>
@@ -1303,7 +1306,7 @@ watch(
             </li>
           </ul>
           <p v-if="formatLinks.length === 0" class="hint">This book has no files.</p>
-          <div class="row">
+          <div v-if="!readonly" class="row">
             <button type="button" class="edit small" :disabled="formatBusy" @click="formatInput?.click()">{{ formatBusy ? "Working…" : "Add format…" }}</button>
             <input ref="formatInput" type="file" class="hidden-file-input" @change="addFormatFile" />
           </div>
@@ -1318,9 +1321,9 @@ watch(
             <span v-if="dataFilesLoading" class="hint">Loading…</span>
             <span v-for="[relpath, stat] in Object.entries(dataFiles)" :key="relpath" class="format-chip" :title="`${stat.size} bytes`">
               {{ dataFileName(relpath) }}
-              <button type="button" class="format-chip-remove" :disabled="dataFileBusy" :aria-label="`Remove ${dataFileName(relpath)}`" @click="removeDataFileClick(relpath)">✕</button>
+              <button v-if="!readonly" type="button" class="format-chip-remove" :disabled="dataFileBusy" :aria-label="`Remove ${dataFileName(relpath)}`" @click="removeDataFileClick(relpath)">✕</button>
             </span>
-            <button type="button" class="edit small" :disabled="dataFileBusy" @click="dataFileInput?.click()">{{ dataFileBusy ? "Working…" : "Add data file…" }}</button>
+            <button v-if="!readonly" type="button" class="edit small" :disabled="dataFileBusy" @click="dataFileInput?.click()">{{ dataFileBusy ? "Working…" : "Add data file…" }}</button>
             <input ref="dataFileInput" type="file" class="hidden-file-input" @change="addDataFile" />
           </div>
         </CollapsibleSection>
@@ -1328,14 +1331,14 @@ watch(
         <CollapsibleSection id="actions" title="Actions" :open="sections.actions" @toggle="toggle('actions')">
           <div class="actions-row">
             <button v-if="readableFormat" class="read primary" @click="read">Read ({{ readableFormat.toUpperCase() }})</button>
-            <button class="edit" @click="openConvert">Convert…</button>
-            <button class="edit" @click="openShare">Send…</button>
-            <button v-if="canTweak" class="edit" @click="tweakOpen = true">Tweak Book…</button>
+            <button v-if="!readonly" class="edit" @click="openConvert">Convert…</button>
+            <button v-if="!readonly" class="edit" @click="openShare">Send…</button>
+            <button v-if="canTweak && !readonly" class="edit" @click="tweakOpen = true">Tweak Book…</button>
             <button class="edit" @click="openQuickView">Quick View…</button>
             <button class="edit" @click="templateTesterOpen = !templateTesterOpen">Test template…</button>
-            <button v-if="canUnpack" class="edit" :disabled="unpacking" @click="unpackBook">{{ unpacking ? "Working…" : `Unpack ${unpackableFormat?.toUpperCase()}…` }}</button>
-            <button v-if="canUnpack" class="edit" :disabled="unpacking" @click="repackBook">Repack…</button>
-            <button class="delete danger" :disabled="deleting" title="Moves the book to the library Trash; it can be restored from there" @click="deleteBook">{{ deleting ? "Moving…" : "Move to Trash" }}</button>
+            <button v-if="canUnpack && !readonly" class="edit" :disabled="unpacking" @click="unpackBook">{{ unpacking ? "Working…" : `Unpack ${unpackableFormat?.toUpperCase()}…` }}</button>
+            <button v-if="canUnpack && !readonly" class="edit" :disabled="unpacking" @click="repackBook">Repack…</button>
+            <button v-if="!readonly" class="delete danger" :disabled="deleting" title="Moves the book to the library Trash; it can be restored from there" @click="deleteBook">{{ deleting ? "Moving…" : "Move to Trash" }}</button>
           </div>
 
         <div v-if="templateTesterOpen" class="template-tester">
@@ -1733,6 +1736,11 @@ watch(
   flex-direction: column;
   gap: 0.5em;
   flex: 1;
+}
+.meta-fieldset {
+  border: none;
+  padding: 0;
+  margin: 0;
 }
 .fields label {
   display: flex;

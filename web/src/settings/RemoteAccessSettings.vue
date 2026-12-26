@@ -8,13 +8,14 @@
 
 import { computed, onMounted, ref } from "vue";
 import {
-  addRemoteUser, detectTailscaleHost, enableBlocker, getRemoteAccess, listRemoteUsers, remoteUrl, removeRemoteUser, saveRemoteAccess, serveCommand,
+  addRemoteUser, detectTailscaleHost, enableBlocker, getRemoteAccess, listRemoteUsers, pickBrowseRootFolder, remoteUrl, removeRemoteUser, saveRemoteAccess, serveCommand,
   setRemoteUserPassword, setRemoteUserReadonly, statusLine, type RemoteAccessSettings, type RemoteAccessStatus, type RemoteUser,
 } from "./remoteAccess";
 
 const status = ref<RemoteAccessStatus | null>(null);
-const form = ref<RemoteAccessSettings>({ enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", last_error: null });
+const form = ref<RemoteAccessSettings>({ enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", browse_roots: [], last_error: null });
 const users = ref<RemoteUser[]>([]);
+const newRoot = ref("");
 const error = ref<string | null>(null);
 const note = ref<string | null>(null);
 const busy = ref(false);
@@ -39,12 +40,39 @@ function message(e: unknown): string {
 async function load() {
   try {
     status.value = await getRemoteAccess();
-    form.value = { ...status.value.settings };
+    form.value = { ...status.value.settings, browse_roots: [...(status.value.settings.browse_roots ?? [])] };
     users.value = await listRemoteUsers();
     if (!form.value.trusted_host && form.value.mode === "tailscale") await detect(true);
   } catch (e) {
     error.value = message(e);
   }
+}
+
+function addRootPath(raw: string) {
+  const trimmed = raw.trim();
+  if (!trimmed) return;
+  if (!form.value.browse_roots.some((r) => r.toLowerCase() === trimmed.toLowerCase())) {
+    form.value.browse_roots = [...form.value.browse_roots, trimmed];
+  }
+}
+
+function addTypedRoot() {
+  addRootPath(newRoot.value);
+  newRoot.value = "";
+}
+
+async function pickBrowseRoot() {
+  error.value = null;
+  try {
+    const picked = await pickBrowseRootFolder();
+    if (picked) addRootPath(picked);
+  } catch (e) {
+    error.value = message(e);
+  }
+}
+
+function removeBrowseRoot(index: number) {
+  form.value.browse_roots = form.value.browse_roots.filter((_, i) => i !== index);
 }
 
 async function detect(quiet = false) {
@@ -175,6 +203,25 @@ onMounted(load);
           Other devices open <code>{{ url }}</code> (use this computer's address). The server listens on every network interface; use your firewall to limit which ones.
         </p>
       </template>
+
+      <div class="remote-browse-roots" data-testid="remote-browse-roots">
+        <h4>Allowed folders for remote browsing</h4>
+        <p class="hint">
+          Remote browsers can browse inside these folders when using Add folder, Export a copy, Save to disk, or installing a plugin. Leave empty to disable remote folder browsing (read-only accounts can never browse folders).
+        </p>
+        <p v-if="form.browse_roots.length === 0" class="hint" data-testid="remote-no-roots">No folders allowed yet — remote folder browsing is disabled.</p>
+        <ul v-else class="remote-roots-list" data-testid="remote-roots-list">
+          <li v-for="(root, idx) in form.browse_roots" :key="root" :data-root="root">
+            <code class="remote-root-path">{{ root }}</code>
+            <button type="button" data-testid="remote-root-remove" @click="removeBrowseRoot(idx)">Remove</button>
+          </li>
+        </ul>
+        <div class="remote-root-add">
+          <button type="button" data-testid="remote-root-pick" @click="pickBrowseRoot">Add folder…</button>
+          <input v-model="newRoot" type="text" placeholder="e.g. D:\Books\Inbox" spellcheck="false" data-testid="remote-root-input" @keydown.enter.prevent="addTypedRoot" />
+          <button type="button" :disabled="!newRoot.trim()" data-testid="remote-root-add" @click="addTypedRoot">Add</button>
+        </div>
+      </div>
     </fieldset>
 
     <p class="status" role="status" data-testid="remote-status">{{ line }}</p>
@@ -270,5 +317,40 @@ onMounted(load);
 .remote-add-user h5 {
   margin: 0;
   flex-basis: 100%;
+}
+.remote-browse-roots {
+  display: grid;
+  gap: var(--sp-2);
+}
+.remote-browse-roots h4 {
+  margin: 0;
+}
+.remote-roots-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: var(--sp-2);
+}
+.remote-roots-list li {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.remote-root-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.remote-root-add {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.remote-root-add input {
+  flex: 1;
+  min-width: 14rem;
 }
 </style>

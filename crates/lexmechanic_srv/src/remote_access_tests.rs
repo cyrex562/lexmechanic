@@ -501,6 +501,10 @@ async fn a_read_only_user_can_read_and_cannot_write() {
         ("GET", "/news/status/abc"),
         ("POST", "/news/status/abc"),
         ("POST", "/plugins/inspect"),
+        ("GET", "/metadata/cover-proxy?url=http://example.com/c.jpg"),
+        ("HEAD", "/metadata/cover-proxy?url=http://example.com/c.jpg"),
+        ("GET", "/fs/roots"),
+        ("GET", "/fs/list"),
     ] {
         let resp = send(&state, "127.0.0.1", method, uri, &ro(&json), r#"{"cmd":"remove","args":[[1]]}"#).await;
         let want_forbidden = !matches!(uri, "/cdb/cmd/remove/0" | "/conversion/start/1") || method == "POST";
@@ -529,6 +533,27 @@ async fn the_user_menu_data_is_in_library_info() {
     let resp = send(&state, "127.0.0.1", "GET", "/ajax/library-info", &[("host", TAILNET), ("cookie", &pair)], "").await;
     let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
     assert_eq!(body["user"], serde_json::json!({ "name": "ro", "readonly": true }));
+    assert_eq!(body["can_browse_fs"], false);
+}
+
+#[tokio::test]
+async fn can_browse_fs_is_true_only_for_write_users_when_roots_are_configured() {
+    let root = tempfile::tempdir().unwrap();
+    let mut opts = tailnet_opts();
+    opts.browse_root = vec![root.path().to_string_lossy().into_owned()];
+    let (_d, state) = state_with(opts);
+
+    let alice_pair = cookie_pair(&login(&state, "127.0.0.1", &[("host", TAILNET)], "alice", "hunter2").await);
+    let resp = send(&state, "127.0.0.1", "GET", "/ajax/library-info", &[("host", TAILNET), ("cookie", &alice_pair)], "").await;
+    let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+    assert_eq!(body["can_browse_fs"], true);
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/fs/roots", &[("host", TAILNET), ("cookie", &alice_pair)], "").await.status(), StatusCode::OK);
+
+    let ro_pair = cookie_pair(&login(&state, "127.0.0.1", &[("host", TAILNET)], "ro", "swordfish").await);
+    let resp = send(&state, "127.0.0.1", "GET", "/ajax/library-info", &[("host", TAILNET), ("cookie", &ro_pair)], "").await;
+    let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+    assert_eq!(body["can_browse_fs"], false);
+    assert_eq!(send(&state, "127.0.0.1", "GET", "/fs/roots", &[("host", TAILNET), ("cookie", &ro_pair)], "").await.status(), StatusCode::FORBIDDEN);
 }
 
 // ---- startup ---------------------------------------------------------------

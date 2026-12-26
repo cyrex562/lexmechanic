@@ -183,6 +183,8 @@ defineExpose({ requestClose });
   box-sizing: border-box;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
   gap: 0.75em;
+  max-height: 90vh;
+  max-height: 90dvh;
 }
 .dialog-panel:focus {
   outline: none;
@@ -203,7 +205,9 @@ defineExpose({ requestClose });
   width: 94vw;
   max-width: none;
   height: 90vh;
+  height: 90dvh;
   max-height: 90vh;
+  max-height: 90dvh;
 }
 .dialog-panel.dialog-bare {
   position: fixed;

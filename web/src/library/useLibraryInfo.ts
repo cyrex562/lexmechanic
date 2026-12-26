@@ -28,6 +28,8 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
   const storage = ref<StorageInfo | null>(null);
   // Who is signed in, for the user menu; null when the server has no login (the desktop app).
   const currentUser = ref<SignedInUser | null>(null);
+  // Whether server-side folder browsing is enabled for this caller.
+  const canBrowseFs = ref(false);
   const banner = computed(() => storageBanner(storage.value));
   const bannerDismissed = ref(false);
 
@@ -73,6 +75,7 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
       const info = await fetchLibraryInfo();
       storage.value = info.storage;
       currentUser.value = info.user;
+      canBrowseFs.value = info.canBrowseFs;
       libraryName.value = info.name;
       libraryPath.value = info.path;
       libraryId.value = info.id;
@@ -319,7 +322,7 @@ export function useLibraryInfo({ libraryChanged }: { libraryChanged: () => Promi
   }
 
   return {
-    libraryName, libraryPath, libraryId, libraryMap, copyTargets, storage, currentUser, banner, bannerDismissed,
+    libraryName, libraryPath, libraryId, libraryMap, copyTargets, storage, currentUser, canBrowseFs, banner, bannerDismissed,
     changeLogWarning, changeLogRepairBusy, changeLogRepairError, refreshChangeLogStatus, repairChangeLogNow,
     loadLibraryInfo, markRowsReady,
     untracked, scanPromptDismissed, promptScanBusy, promptScanProgress, promptScanSummary, promptScanError, scanFromPrompt, stopPromptScan, dismissScanPrompt, closeScanResult,

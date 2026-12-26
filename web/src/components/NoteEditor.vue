@@ -5,7 +5,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { fileToDataUrl } from "../library/api";
 import { fetchNoteByName, saveNote, type NoteImageSpec } from "../library/notes";
 
-const props = defineProps<{ field: string; itemName: string }>();
+const props = withDefaults(defineProps<{ field: string; itemName: string; readonly?: boolean }>(), { readonly: false });
 const emit = defineEmits<{ close: [] }>();
 
 const loading = ref(true);
@@ -129,7 +129,7 @@ async function save() {
       <p v-if="saveError" class="error">{{ saveError }}</p>
 
     </template>
-    <template v-if="!loading && !error" #footer>
+    <template v-if="!loading && !error && !readonly" #footer>
       <template v-if="!editing">
         <button type="button" class="primary" @click="startEditing">Edit note</button>
       </template>

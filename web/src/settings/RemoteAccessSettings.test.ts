@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RemoteAccessSettings from "./RemoteAccessSettings.vue";
 import { enableBlocker, remoteUrl, serveCommand, statusLine, type RemoteAccessSettings as Settings, type RemoteAccessStatus, type RemoteUser } from "./remoteAccess";
 
-const OFF: Settings = { enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", last_error: null };
+const OFF: Settings = { enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", browse_roots: [], last_error: null };
 
 function statusFor(settings: Settings, extra: Partial<RemoteAccessStatus> = {}): RemoteAccessStatus {
   return { settings, running_port: 41234, listening: true, active: false, user_count: 0, serve_command: serveCommand(settings.port), url: remoteUrl(settings), ...extra };
@@ -53,6 +53,8 @@ beforeEach(() => {
         case "save_remote_access":
           stored = (args as { settings: Settings }).settings;
           return statusFor(stored, { user_count: users.length });
+        case "pick_folder":
+          return "D:\\Books\\Inbox";
       }
       throw new Error(`unexpected command ${cmd}`);
     }),
@@ -155,8 +157,34 @@ describe("the settings section", () => {
     await click(q(el, "remote-enable"));
     expect(el.querySelector("[data-testid=remote-blocker]")).toBeNull();
     await click(q(el, "remote-apply"));
-    expect(sent("save_remote_access")[0].args).toEqual({ settings: { enabled: true, port: 8080, mode: "tailscale", trusted_host: "box.tail1234.ts.net", listen_on: "0.0.0.0", last_error: null } });
+    expect(sent("save_remote_access")[0].args).toEqual({ settings: { enabled: true, port: 8080, mode: "tailscale", trusted_host: "box.tail1234.ts.net", listen_on: "0.0.0.0", browse_roots: [], last_error: null } });
     expect(el.textContent).toContain("Restarting the server");
+  });
+
+  it("manages allowed folders for remote browsing and saves them on Apply", async () => {
+    tailscaleName = "box.tail1234.ts.net";
+    users = [{ name: "alice", readonly: false }];
+    const el = await mount();
+    expect(q(el, "remote-no-roots")).not.toBeNull();
+
+    // Pick via native dialog.
+    await click(q(el, "remote-root-pick"));
+    expect(sent("pick_folder")).toHaveLength(1);
+    expect(el.textContent).toContain("D:\\Books\\Inbox");
+
+    // Add another typed path and remove the first.
+    await type(q(el, "remote-root-input") as HTMLInputElement, "E:\\Exports");
+    await click(q(el, "remote-root-add"));
+    expect(el.querySelectorAll("[data-testid=remote-roots-list] li")).toHaveLength(2);
+
+    await click(el.querySelector("[data-root='D:\\\\Books\\\\Inbox'] [data-testid=remote-root-remove]") as HTMLElement);
+    expect(el.querySelectorAll("[data-testid=remote-roots-list] li")).toHaveLength(1);
+
+    await click(q(el, "remote-enable"));
+    await click(q(el, "remote-apply"));
+    expect(sent("save_remote_access")[0].args).toEqual({
+      settings: { enabled: true, port: 8080, mode: "tailscale", trusted_host: "box.tail1234.ts.net", listen_on: "0.0.0.0", browse_roots: ["E:\\Exports"], last_error: null },
+    });
   });
 
   it("warns that Local network mode is plain HTTP and asks for no Tailscale name there", async () => {

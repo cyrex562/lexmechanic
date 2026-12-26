@@ -34,15 +34,17 @@ export interface MenuItem<T extends string> {
 }
 
 /** `query` is the search on screen: with one, the menu offers to turn it into a virtual library. */
-export function vlMenuItems(names: string[], active: string, query = ""): MenuItem<VlMenuId>[] {
+export function vlMenuItems(names: string[], active: string, query = "", readonly = false): MenuItem<VlMenuId>[] {
   const items: MenuItem<VlMenuId>[] = [
     { id: VL_NONE, label: "All books", enabled: true, checked: active === "" },
   ];
   for (const name of names) {
     items.push({ id: `vl:${name}`, label: name, enabled: true, checked: active === name });
   }
-  if (query.trim()) items.push({ id: VL_FROM_SEARCH, label: "Make a virtual library from this search…", enabled: true, startsGroup: true });
-  items.push({ id: VL_MANAGE, label: "Manage virtual libraries…", enabled: true, startsGroup: !query.trim() });
+  if (!readonly) {
+    if (query.trim()) items.push({ id: VL_FROM_SEARCH, label: "Make a virtual library from this search…", enabled: true, startsGroup: true });
+    items.push({ id: VL_MANAGE, label: "Manage virtual libraries…", enabled: true, startsGroup: !query.trim() });
+  }
   return items;
 }
 
@@ -56,20 +58,22 @@ export function readVlChoice(id: VlMenuId): VlChoice {
 }
 
 /** `query` is the search on screen: with one, "Save this search…" leads the menu. */
-export function savedMenuItems(names: string[], query = ""): MenuItem<SavedMenuId>[] {
+export function savedMenuItems(names: string[], query = "", readonly = false): MenuItem<SavedMenuId>[] {
   const items: MenuItem<SavedMenuId>[] = [];
-  if (query.trim()) items.push({ id: SAVED_SAVE, label: "Save this search…", enabled: true });
+  if (!readonly && query.trim()) items.push({ id: SAVED_SAVE, label: "Save this search…", enabled: true });
   items.push(
     ...names.map((name) => ({
       id: `ss:${name}` as SavedMenuId,
       label: name,
       enabled: true,
-      ...(query.trim() && names[0] === name ? { startsGroup: true } : {}),
+      ...(!readonly && query.trim() && names[0] === name ? { startsGroup: true } : {}),
     })),
   );
-  // Always offered, so an empty list still explains where saved
-  // searches come from instead of showing a bare "No actions".
-  items.push({ id: SAVED_MANAGE, label: "Manage saved searches…", enabled: true, startsGroup: items.length > 0 });
+  // Always offered for write-capable accounts, so an empty list still explains
+  // where saved searches come from instead of showing a bare "No actions".
+  if (!readonly) {
+    items.push({ id: SAVED_MANAGE, label: "Manage saved searches…", enabled: true, startsGroup: items.length > 0 });
+  }
   return items;
 }
 

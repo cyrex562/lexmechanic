@@ -62,13 +62,17 @@ pub struct RemoteAccess {
     pub trusted_host: String,
     /// Local-network mode: the address to listen on. Only `0.0.0.0` is accepted (see `validated`).
     pub listen_on: String,
+    /// Server folders remote browsers may browse when picking a folder (Add folder,
+    /// Export a copy, Save to disk, plugin install). Empty disables remote browsing.
+    #[serde(default)]
+    pub browse_roots: Vec<String>,
     /// Why the last attempt to turn this on failed, if it did. Cleared by the next save.
     pub last_error: Option<String>,
 }
 
 impl Default for RemoteAccess {
     fn default() -> RemoteAccess {
-        RemoteAccess { enabled: false, port: default_port(), mode: default_mode(), trusted_host: String::new(), listen_on: default_listen_on(), last_error: None }
+        RemoteAccess { enabled: false, port: default_port(), mode: default_mode(), trusted_host: String::new(), listen_on: default_listen_on(), browse_roots: Vec::new(), last_error: None }
     }
 }
 
@@ -102,6 +106,26 @@ impl RemoteAccess {
             }
             out.listen_on = ip.to_string();
         }
+        let mut cleaned_roots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw in &out.browse_roots {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if !p.is_absolute() {
+                return Err(format!("Allowed browse folder {trimmed:?} must be an absolute path."));
+            }
+            if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(format!("Allowed browse folder {trimmed:?} cannot contain \"..\"."));
+            }
+            let key = if cfg!(windows) { trimmed.replace('/', "\\").to_lowercase() } else { trimmed.to_string() };
+            if seen.insert(key) {
+                cleaned_roots.push(trimmed.to_string());
+            }
+        }
+        out.browse_roots = cleaned_roots;
         Ok(out)
     }
 
@@ -129,6 +153,13 @@ impl RemoteAccess {
         if !self.trusted_host.is_empty() {
             flags.push("--trusted-host".to_string());
             flags.push(self.trusted_host.clone());
+        }
+        for root in &self.browse_roots {
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                flags.push("--browse-root".to_string());
+                flags.push(trimmed.to_string());
+            }
         }
         flags
     }
@@ -332,6 +363,28 @@ mod tests {
         let ra: RemoteAccess = serde_json::from_str("{}").unwrap();
         assert_eq!(ra, RemoteAccess::default());
         assert!(!ra.enabled);
+        assert!(ra.browse_roots.is_empty());
+    }
+
+    #[test]
+    fn browse_roots_are_validated_deduplicated_and_passed_to_server() {
+        let root_a = if cfg!(windows) { r"C:\Books\Inbox" } else { "/srv/books/inbox" };
+        let root_b = if cfg!(windows) { r"D:\Exports" } else { "/srv/exports" };
+        let ra = RemoteAccess {
+            browse_roots: vec![format!("  {root_a}  "), "".to_string(), root_a.to_string(), root_b.to_string()],
+            ..enabled(MODE_TAILSCALE)
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(ra.browse_roots, vec![root_a, root_b]);
+        let flags = ra.server_flags(Path::new("/cfg/users.sqlite"));
+        assert!(flags.windows(2).any(|w| w == ["--browse-root", root_a]));
+        assert!(flags.windows(2).any(|w| w == ["--browse-root", root_b]));
+
+        // Relative paths and `..` are rejected.
+        assert!(RemoteAccess { browse_roots: vec!["relative/dir".into()], ..enabled(MODE_TAILSCALE) }.validated().is_err());
+        let parent = if cfg!(windows) { r"C:\Books\..\Secret" } else { "/srv/books/../secret" };
+        assert!(RemoteAccess { browse_roots: vec![parent.into()], ..enabled(MODE_TAILSCALE) }.validated().is_err());
     }
 
     #[test]

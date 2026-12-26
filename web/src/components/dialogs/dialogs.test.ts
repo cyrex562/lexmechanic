@@ -136,6 +136,15 @@ describe("the dialogs taken out of the library view", () => {
     expect(api.saveToDisk.mock.calls[0][2]).toBe("/tmp/out");
   });
 
+  it("Save to disk: offers Browse… when server folder browsing is enabled", async () => {
+    await mount(SaveToDiskDialog, { ids: [1], canBrowseFs: false });
+    expect(document.body.querySelector("[data-testid=browse]")).toBeNull();
+    app!.unmount();
+    host!.remove();
+    await mount(SaveToDiskDialog, { ids: [1], canBrowseFs: true });
+    expect(document.body.querySelector("[data-testid=browse]")).not.toBeNull();
+  });
+
   it("Merge books: Cancel then Review, which becomes Merge and reports the result", async () => {
     api.mergeBooks.mockImplementation(async (req: { dry_run?: boolean }) => ({ ok: true, dry_run: !!req.dry_run, dest: 1, mode: "merge_and_delete", results: [], metadata_changed: [], cover_from: null, trashed: [], failed: [], errors: [], warnings: [] }));
     const merged = vi.fn();

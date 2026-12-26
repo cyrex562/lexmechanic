@@ -223,4 +223,14 @@ const chevronName = computed(() => {
 }
 /* Note the chevron is deliberately *not* dimmed with the body: its
    menu still works when the primary action does not. */
+
+@media (pointer: coarse) {
+  .tb-chevron {
+    width: 30px;
+    border-left: 1px solid var(--border);
+  }
+  .compact .tb-body {
+    height: 36px;
+  }
+}
 </style>

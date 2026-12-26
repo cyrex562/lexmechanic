@@ -163,6 +163,12 @@ pub struct ServerOptions {
     #[arg(long = "trusted-proxy")]
     #[serde(default)]
     pub trusted_proxy: Vec<String>,
+    /// Server-side folder that remote browsers may browse when picking a folder
+    /// (Add folder, Export a copy, Save to disk, or plugin install). Repeatable.
+    /// Empty (the default) disables server-side folder browsing.
+    #[arg(long = "browse-root")]
+    #[serde(default)]
+    pub browse_root: Vec<String>,
     /// Let requests that come from this machine and name a loopback address
     /// (`127.0.0.1`, `localhost`) skip the login, even when remote access is on.
     /// The desktop app sets this: its window is the machine's owner. Requests
