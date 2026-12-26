@@ -23,7 +23,7 @@ Settings, **Remote access**:
 1. **Add a user** (the list is below the switch). Remote access cannot be turned on with no user to sign in as.
 2. Choose **Tailscale (recommended)**. The app reads this computer's name from `tailscale status --json` if the `tailscale` command is installed; otherwise type it, for example `box.tail1234.ts.net`.
 3. Keep or change the **port** (default 8080). It is fixed, so the address does not change between launches.
-4. Optionally add **Allowed folders for remote browsing** if you want remote browsers (e.g. a laptop or tablet) to pick server folders in Add folder, Export a copy, Save to disk, or plugin install instead of typing full paths. Leave this empty to keep server folder browsing off.
+4. Remote folder browsing automatically includes the library folder opened in the desktop app (updating whenever you switch libraries). Optionally add extra folders under **Allowed folders for remote browsing** if you also want remote browsers to pick folders outside the open library (e.g. an import inbox or export drive).
 5. Tick **Enable remote access** and press **Apply and restart server**. The app restarts its server with `--port <port> --trusted-host <name> --auth` (plus any `--browse-root` entries), then returns you to Settings. If the server cannot start with remote access (the port is taken, say), it is started again without it and the reason is shown.
 6. Run the command shown, **once**, in a terminal:
 

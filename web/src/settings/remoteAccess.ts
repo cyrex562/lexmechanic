@@ -28,6 +28,8 @@ export interface RemoteAccessStatus {
   user_count: number;
   serve_command: string;
   url: string | null;
+  /** Currently opened library folder in the desktop app, automatically included as a browse root. */
+  library_path?: string | null;
 }
 
 export interface RemoteUser {

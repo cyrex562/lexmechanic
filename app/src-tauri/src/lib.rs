@@ -104,7 +104,7 @@ fn start_library(app: &AppHandle, library_path: std::path::PathBuf, landing: &st
         (server::find_free_port().map_err(|e| e.to_string())?, "127.0.0.1".to_string())
     };
     let userdb = settings::users_db_path(app).map_err(|e| e.to_string())?;
-    let remote_flags = remote.server_flags(&userdb);
+    let remote_flags = remote.server_flags(&userdb, &library_path);
 
     let pdfium = server::resolve_pdfium(app);
     // Every library this user has opened before is served alongside the
@@ -192,6 +192,9 @@ struct RemoteAccessStatus {
     serve_command: String,
     /// Where other devices go.
     url: Option<String>,
+    /// The library folder currently opened in the desktop app (automatically allowed
+    /// for remote browsing while remote access is on).
+    library_path: Option<String>,
 }
 
 fn remote_users_tool(app: &AppHandle) -> Result<remote_access::UsersTool, String> {
@@ -207,6 +210,7 @@ fn remote_access_status(app: &AppHandle) -> RemoteAccessStatus {
         active: settings.enabled && settings.last_error.is_none() && running_port == Some(settings.port),
         serve_command: settings.serve_command(),
         url: settings.url(),
+        library_path: settings::load_library_path(app).map(|p| p.to_string_lossy().into_owned()),
         settings,
         running_port,
         listening,
