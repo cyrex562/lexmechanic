@@ -170,4 +170,90 @@ describe("the one Save", () => {
     expect(el.querySelector("#settings-plugins")).toBeNull();
     expect(el.querySelector('[data-nav="email"]')).toBeNull();
   });
+
+  it("enables the bottom Save changes bar for Remote access (Local network) and shows blocker when no users exist", async () => {
+    serverWithProfiles();
+    let users: { name: string; readonly: boolean }[] = [];
+    let savedRemote: unknown = null;
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        switch (cmd) {
+          case "get_auto_reopen":
+            return true;
+          case "get_auto_add_folder":
+            return null;
+          case "get_remote_access":
+            return {
+              settings: { enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", browse_roots: [], last_error: null },
+              running_port: 41234,
+              listening: true,
+              active: false,
+              user_count: users.length,
+              serve_command: "tailscale serve --bg --https=443 http://127.0.0.1:8080",
+              url: null,
+              library_path: "D:\\Library",
+            };
+          case "detect_tailscale_host":
+            return null;
+          case "remote_users_list":
+            return users;
+          case "remote_users_add": {
+            const a = args as { name: string; readonly: boolean };
+            users = [...users, { name: a.name, readonly: a.readonly }];
+            return users;
+          }
+          case "save_remote_access":
+            savedRemote = (args as { settings: unknown }).settings;
+            return {
+              settings: savedRemote,
+              running_port: 8080,
+              listening: true,
+              active: true,
+              user_count: users.length,
+              serve_command: "tailscale serve --bg --https=443 http://127.0.0.1:8080",
+              url: "http://<this machine's address>:8080/",
+              library_path: "D:\\Library",
+            };
+          default:
+            return null;
+        }
+      }),
+    };
+    try {
+      const el = await mount();
+      await settle();
+      const saveBtn = () => el.querySelector<HTMLButtonElement>('[data-testid="save-all"]')!;
+      expect(saveBtn().disabled).toBe(true);
+
+      // Enable remote access + pick Local network with no users yet: bar names Remote access AND shows the blocker.
+      el.querySelector<HTMLInputElement>('[data-testid="remote-enable"]')!.click();
+      el.querySelector<HTMLInputElement>('[data-testid="remote-mode-lan"]')!.click();
+      await settle();
+      expect(el.querySelector('[data-testid="save-status"]')!.textContent).toBe("1 unsaved change: Remote access");
+      expect(el.querySelector('[data-testid="save-blocker"]')!.textContent).toContain("Add a user first");
+      expect(saveBtn().disabled).toBe(true);
+
+      // Add a user -> blocker clears and Save changes becomes clickable.
+      const nameInput = el.querySelector<HTMLInputElement>('[data-testid="remote-new-name"]')!;
+      const pwInput = el.querySelector<HTMLInputElement>('[data-testid="remote-new-password"]')!;
+      nameInput.value = "alice";
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      pwInput.value = "secret";
+      pwInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await nextTick();
+      el.querySelector<HTMLButtonElement>('[data-testid="remote-add"]')!.click();
+      await settle();
+
+      expect(el.querySelector('[data-testid="save-blocker"]')).toBeNull();
+      expect(saveBtn().disabled).toBe(false);
+
+      saveBtn().click();
+      await settle();
+      expect(savedRemote).toMatchObject({ enabled: true, mode: "lan", port: 8080 });
+      expect(el.querySelector('[data-testid="save-status"]')!.textContent).toBe("Saved Remote access.");
+      expect(saveBtn().disabled).toBe(true);
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+  });
 });

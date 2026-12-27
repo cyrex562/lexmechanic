@@ -6,14 +6,17 @@
 // host name and login required; the window comes back to this page. This page
 // never runs `tailscale serve`: it shows the command for the owner to run.
 
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import {
   addRemoteUser, detectTailscaleHost, enableBlocker, getRemoteAccess, listRemoteUsers, pickBrowseRootFolder, remoteUrl, removeRemoteUser, saveRemoteAccess, serveCommand,
   setRemoteUserPassword, setRemoteUserReadonly, statusLine, type RemoteAccessSettings, type RemoteAccessStatus, type RemoteUser,
 } from "./remoteAccess";
 
+const emit = defineEmits<{ "state-change": [state: { dirty: boolean; blocker: string | null }] }>();
+
 const status = ref<RemoteAccessStatus | null>(null);
 const form = ref<RemoteAccessSettings>({ enabled: false, port: 8080, mode: "tailscale", trusted_host: "", listen_on: "0.0.0.0", browse_roots: [], last_error: null });
+const baseline = ref<string | null>(null);
 const users = ref<RemoteUser[]>([]);
 const newRoot = ref("");
 const error = ref<string | null>(null);
@@ -32,6 +35,14 @@ const blocker = computed(() => enableBlocker(form.value, users.value.length));
 const command = computed(() => serveCommand(form.value.port));
 const url = computed(() => remoteUrl(form.value));
 const line = computed(() => statusLine(status.value));
+const snapshot = () => JSON.stringify({ ...form.value, last_error: null });
+const dirty = computed(() => baseline.value !== null && snapshot() !== baseline.value);
+
+watch(
+  [dirty, blocker],
+  ([isDirty, block]) => emit("state-change", { dirty: isDirty, blocker: block }),
+  { immediate: true },
+);
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -43,9 +54,16 @@ async function load() {
     form.value = { ...status.value.settings, browse_roots: [...(status.value.settings.browse_roots ?? [])] };
     users.value = await listRemoteUsers();
     if (!form.value.trusted_host && form.value.mode === "tailscale") await detect(true);
+    baseline.value = snapshot();
   } catch (e) {
     error.value = message(e);
   }
+}
+
+async function discard() {
+  error.value = null;
+  note.value = null;
+  await load();
 }
 
 function addRootPath(raw: string) {
@@ -88,19 +106,28 @@ async function detect(quiet = false) {
   }
 }
 
-async function apply() {
+async function apply(): Promise<boolean> {
+  if (blocker.value) {
+    error.value = blocker.value;
+    return false;
+  }
   error.value = null;
   note.value = null;
   busy.value = true;
   try {
     status.value = await saveRemoteAccess(form.value);
+    baseline.value = snapshot();
     note.value = "Restarting the server with these settings…";
+    return true;
   } catch (e) {
     error.value = message(e);
+    return false;
   } finally {
     busy.value = false;
   }
 }
+
+defineExpose({ apply, discard, dirty, blocker });
 
 async function copyCommand() {
   try {
@@ -227,14 +254,6 @@ onMounted(load);
       </div>
     </fieldset>
 
-    <p class="status" role="status" data-testid="remote-status">{{ line }}</p>
-    <p v-if="blocker" class="hint" data-testid="remote-blocker">{{ blocker }}</p>
-    <div class="plugin-actions">
-      <button type="button" class="primary" :disabled="busy || blocker !== null" data-testid="remote-apply" @click="apply">{{ busy ? "Working…" : "Apply and restart server" }}</button>
-    </div>
-    <p v-if="note" class="saved" role="status">{{ note }}</p>
-    <p v-if="error" class="error" role="alert" data-testid="remote-error">{{ error }}</p>
-
     <h4>Users</h4>
     <p class="hint">These accounts are for remote devices only. This computer's own window never asks you to sign in. A read-only user can look at the library but not change it.</p>
     <p v-if="users.length === 0" class="hint" data-testid="remote-no-users">No users yet. Add one to turn remote access on.</p>
@@ -260,6 +279,14 @@ onMounted(load);
       <label class="field checkbox"><input v-model="newReadonly" type="checkbox" data-testid="remote-new-readonly" /> Read-only</label>
       <button type="submit" :disabled="busy || !newName.trim() || !newPassword" data-testid="remote-add">Add user</button>
     </form>
+
+    <p class="status" role="status" data-testid="remote-status">{{ line }}</p>
+    <p v-if="blocker" class="warning" role="alert" data-testid="remote-blocker">{{ blocker }}</p>
+    <div class="plugin-actions">
+      <button type="button" class="primary" :disabled="busy || blocker !== null" data-testid="remote-apply" @click="apply">{{ busy ? "Working…" : "Apply and restart server" }}</button>
+    </div>
+    <p v-if="note" class="saved" role="status">{{ note }}</p>
+    <p v-if="error" class="error" role="alert" data-testid="remote-error">{{ error }}</p>
   </div>
 </template>
 
