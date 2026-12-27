@@ -382,11 +382,25 @@ function markClean(...keys: SectionKey[]) {
   baseline.value = next;
 }
 const unsaved = computed(() => dirtySections(baseline.value, current.value));
+const remoteRef = ref<InstanceType<typeof RemoteAccessSettings> | null>(null);
+const remoteState = ref<{ dirty: boolean; blocker: string | null }>({ dirty: false, blocker: null });
+const allUnsavedLabels = computed(() => [...unsaved.value.map((k) => SECTION_LABEL[k]), ...(remoteState.value.dirty ? ["Remote access"] : [])]);
+const hasUnsaved = computed(() => allUnsavedLabels.value.length > 0);
+const saveBlockedReason = computed(() => (remoteState.value.dirty ? remoteState.value.blocker : null));
+const unsavedText = computed(() => {
+  const n = allUnsavedLabels.value.length;
+  if (n === 0) return "";
+  return `${n} unsaved ${n === 1 ? "change" : "changes"}: ${allUnsavedLabels.value.join(", ")}`;
+});
 const saving = ref(false);
 const savers: Record<SectionKey, () => Promise<void>> = { library: saveLibraryPrefs, reading: saveReaderPrefs, keyboard: saveKeymap, toolbar: saveToolbarPrefs, colors: saveColoringRules, email: persistEmailAccount };
 
 /** Saves every section with unsaved edits; the ones that fail stay unsaved, with the reason. */
 async function saveAll() {
+  if (saveBlockedReason.value) {
+    error.value = `Remote access: ${saveBlockedReason.value}`;
+    return;
+  }
   saving.value = true;
   savedMessage.value = null;
   error.value = null;
@@ -401,6 +415,11 @@ async function saveAll() {
       failed.push(`${SECTION_LABEL[key]}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
+  if (remoteState.value.dirty && remoteRef.value) {
+    const ok = await remoteRef.value.apply();
+    if (ok) saved.push("Remote access");
+    else failed.push("Remote access");
+  }
   if (saved.length > 0) savedMessage.value = `Saved ${saved.join(", ")}.`;
   if (failed.length > 0) error.value = `Not saved: ${failed.join("; ")}`;
   saving.value = false;
@@ -410,12 +429,13 @@ async function saveAll() {
 async function discardAll() {
   savedMessage.value = null;
   error.value = null;
-  await Promise.all([load(), loadColoringRules(), loadEmailAccount()]);
+  await Promise.all([load(), loadColoringRules(), loadEmailAccount(), remoteRef.value?.discard()]);
 }
 
 onBeforeRouteLeave(async () => {
-  if (unsaved.value.length === 0) return true;
-  return confirmDialog(`${describeUnsaved(unsaved.value)}. Leave without saving?`, { title: "Unsaved settings", confirmLabel: "Leave", danger: true });
+  if (!hasUnsaved.value) return true;
+  const summary = unsaved.value.length === allUnsavedLabels.value.length ? describeUnsaved(unsaved.value) : unsavedText.value;
+  return confirmDialog(`${summary}. Leave without saving?`, { title: "Unsaved settings", confirmLabel: "Leave", danger: true });
 });
 
 // The nav: the sections in page order, a click scrolls to one.
@@ -487,7 +507,7 @@ async function toggleAutoReopen() {
       <ul>
         <li v-for="n in navSections" :key="n.id">
           <button type="button" :data-nav="n.id" :class="{ current: activeNav === n.id }" :aria-current="activeNav === n.id ? 'location' : undefined" @click="goToSection(n.id)">
-            {{ n.label }}<span v-if="n.key && unsaved.includes(n.key)" class="unsaved-dot" title="Unsaved changes" role="img" aria-label="unsaved changes">●</span>
+            {{ n.label }}<span v-if="(n.key && unsaved.includes(n.key)) || (n.id === 'remote' && remoteState.dirty)" class="unsaved-dot" title="Unsaved changes" role="img" aria-label="unsaved changes">●</span>
           </button>
         </li>
       </ul>
@@ -748,7 +768,7 @@ async function toggleAutoReopen() {
 
       <section v-if="showAppSettings" id="settings-remote" class="pane">
         <h3>Remote access</h3>
-        <RemoteAccessSettings />
+        <RemoteAccessSettings ref="remoteRef" @state-change="remoteState = $event" />
       </section>
 
       <section v-if="showAppSettings" id="settings-app" class="pane">
@@ -764,11 +784,12 @@ async function toggleAutoReopen() {
 
     <!-- One Save for the sections above that are saved together: it says what is unsaved and stays in view. -->
     <div class="save-bar" role="region" aria-label="Save changes" data-testid="save-bar">
-      <span class="save-status" role="status" data-testid="save-status">{{ unsaved.length > 0 ? describeUnsaved(unsaved) : savedMessage || "All changes saved." }}</span>
-      <span v-if="unsaved.length > 0 && savedMessage" class="saved">{{ savedMessage }}</span>
+      <span class="save-status" role="status" data-testid="save-status">{{ hasUnsaved ? unsavedText : savedMessage || "All changes saved." }}</span>
+      <span v-if="saveBlockedReason" class="error save-blocker" role="alert" data-testid="save-blocker">{{ saveBlockedReason }}</span>
+      <span v-else-if="hasUnsaved && savedMessage" class="saved">{{ savedMessage }}</span>
       <span class="spacer"></span>
-      <button type="button" :disabled="saving || unsaved.length === 0" data-testid="discard" @click="discardAll">Discard changes</button>
-      <button type="button" class="primary" :disabled="saving || unsaved.length === 0" data-testid="save-all" @click="saveAll">{{ saving ? "Saving…" : "Save changes" }}</button>
+      <button type="button" :disabled="saving || !hasUnsaved" data-testid="discard" @click="discardAll">Discard changes</button>
+      <button type="button" class="primary" :disabled="saving || !hasUnsaved || saveBlockedReason !== null" data-testid="save-all" @click="saveAll">{{ saving ? "Saving…" : "Save changes" }}</button>
     </div>
   </div>
 </template>
